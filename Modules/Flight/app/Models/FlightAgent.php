@@ -102,6 +102,10 @@ class FlightAgent extends Model
             return false;
         }
 
+        // Explicitly load the parent so this helper remains safe when Eloquent
+        // lazy loading is disabled (for example while building API resources).
+        $this->loadMissing('distributor');
+
         if ($this->distributor && ! $this->distributor->isActive()) {
             return false;
         }

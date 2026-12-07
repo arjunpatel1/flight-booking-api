@@ -882,7 +882,7 @@
                             <div class="airline-block">
                                 <div class="itinerary-badges">${badgesHtml}</div>
                                 <div class="airline-name">${it.airline.name}</div>
-                                <div class="flight-no">${it.flight_number} • ${it.aircraft.model}</div>
+                                <div class="flight-no">${it.flight_number}${it.aircraft?.model ? ` • ${it.aircraft.model}` : ''}</div>
                                 <div style="font-size: 11px; color: #94A3B8; margin-top: 4px;">Source: ${it.source.toUpperCase()}</div>
                             </div>
 

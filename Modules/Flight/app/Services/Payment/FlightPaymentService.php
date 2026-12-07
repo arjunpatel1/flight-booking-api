@@ -370,6 +370,25 @@ class FlightPaymentService
 
         $booking = FlightBooking::whereKey($payment->flight_booking_id)->lockForUpdate()->firstOrFail();
         if ($booking->payment_status !== PaymentStatus::PAID) {
+            // The money is in, but the booking may not be honourable any more:
+            // it was cancelled (or failed) while the payment was pending, or
+            // its hold ran out and the seats were sold to someone else. Never
+            // reopen it or sell seats the flight no longer has: refund in full.
+            $cannotHonour = match (true) {
+                in_array($booking->booking_status, [BookingStatus::CANCELLED, BookingStatus::FAILED], true)
+                    => 'The booking was already closed when the payment arrived.',
+                ! $this->holdService->convertForPaidBooking($booking, allOrNothing: true)
+                    => 'The seats were no longer available when the payment arrived.',
+                default => null,
+            };
+            if ($cannotHonour !== null) {
+                $booking->forceFill(['payment_status' => PaymentStatus::PAID, 'payment_reference' => $payment->payment_reference])->save();
+                app(\Modules\Flight\Services\Servicing\FlightServicingService::class)
+                    ->refundPaymentThatCannotBeHonoured($booking, $payment, $cannotHonour);
+
+                return $booking->fresh();
+            }
+
             $booking->update([
                 'payment_status'    => PaymentStatus::PAID,
                 'booking_status'    => $this->paidBookingStatus($booking),
@@ -568,7 +587,7 @@ class FlightPaymentService
         $booking = $this->resolveBooking($bookingIdentifier, $tenant);
 
         if ($booking->trip_reference) {
-            throw new DomainException('This flight is part of a trip, which is paid online in one payment.');
+            return $this->payTripWithWallet($booking, $params, $tenant, $user);
         }
 
         // 1. Idempotency Check: if already completed with this key, return existing payment
@@ -709,8 +728,11 @@ class FlightPaymentService
     {
         // 1. Verify Webhook Signature
         $isLocalMockWebhook = strtolower($gateway) === 'mock' && app()->environment('local', 'testing');
+        // Each agency's own Razorpay account signs with its own webhook secret:
+        // find whose payment this is (read only) before checking the signature.
+        $webhookTenantId = $this->webhookTenantId($payload);
         if (! $isLocalMockWebhook
-            && (! $signature || ! $this->gatewayAdapter->verifyWebhookSignature($rawBody, $signature))) {
+            && (! $signature || ! $this->gatewayAdapter->verifyWebhookSignature($rawBody, $signature, null, $webhookTenantId))) {
             throw new DomainException('Missing or invalid payment webhook signature.');
         }
 
@@ -800,6 +822,99 @@ class FlightPaymentService
 
             return ['status' => 'processed', 'event' => $event];
         });
+    }
+
+    /** The agency a Razorpay webhook is about, from its order or payment id. */
+    public function webhookTenantId(array $payload): ?int
+    {
+        $entity = (array) (data_get($payload, 'payload.payment.entity') ?? data_get($payload, 'payload.refund.entity') ?? []);
+        $orderId = $entity['order_id'] ?? ($payload['order_id'] ?? null);
+        $paymentId = $entity['payment_id'] ?? $entity['id'] ?? ($payload['payment_id'] ?? null);
+
+        $query = FlightPayment::query()->where(function ($match) use ($orderId, $paymentId): void {
+            $match->whereRaw('1 = 0');
+            if (filled($orderId)) {
+                $match->orWhere('gateway_order_id', (string) $orderId);
+            }
+            if (filled($paymentId)) {
+                $match->orWhere('gateway_transaction_id', (string) $paymentId);
+            }
+        });
+        $tenantId = $query->value('tenant_id');
+
+        return $tenantId ? (int) $tenantId : null;
+    }
+
+    /** Atomically debit a B2B wallet for every flight in a linked trip. */
+    protected function payTripWithWallet(FlightBooking $lead, array $params, ?Tenant $tenant, ?User $user): FlightPayment
+    {
+        $siblings = $this->tripBookings($lead);
+        if ($siblings->count() < 2) throw new DomainException('The trip does not contain all of its flight legs.');
+        $amounts = [];
+        foreach ($siblings as $sibling) {
+            $this->verifyBookingPayability($sibling);
+            $amounts[$sibling->id] = $this->calculateAuthoritativeAmount($sibling);
+        }
+        $totalAmount = array_sum($amounts);
+        $wallet = $this->resolveB2BWallet($lead, $params, $user);
+
+        return DB::transaction(function () use ($lead, $siblings, $amounts, $totalAmount, $wallet, $params, $user) {
+            $lockedBookings = FlightBooking::whereIn('id', $siblings->pluck('id'))->orderBy('trip_leg')->lockForUpdate()->get();
+            $lockedWallet = FlightB2BWallet::whereKey($wallet->id)->lockForUpdate()->firstOrFail();
+            if ($lockedBookings->every(fn ($item) => $item->payment_status === PaymentStatus::PAID)) {
+                $existing = FlightPayment::where('flight_booking_id', $lead->id)->where('status', FlightPaymentStatus::COMPLETED)->latest('id')->first();
+                if ($existing) return $existing;
+            }
+            if ($lockedBookings->contains(fn ($item) => $item->payment_status === PaymentStatus::PAID)) {
+                throw new DomainException('Some flights in this trip are already paid. Contact the agency before retrying.');
+            }
+            $this->assertWalletOwnerIsActive($lockedWallet);
+            if ($lockedWallet->available_credit < $totalAmount) {
+                throw new InsufficientBalanceException(
+                    requestedAmount: $totalAmount,
+                    availableCredit: $lockedWallet->available_credit,
+                    balance: (float) $lockedWallet->balance,
+                    creditLimit: (float) $lockedWallet->credit_limit,
+                );
+            }
+
+            $firstPayment = null;
+            foreach ($lockedBookings as $sibling) {
+                $amount = (float) $amounts[$sibling->id];
+                $currency = $sibling->currency ?: 'INR';
+                $idempotencyKey = filled($params['idempotency_key'] ?? null)
+                    ? Str::limit((string) $params['idempotency_key'].'-'.$sibling->trip_leg, 100, '') : null;
+                $walletTxn = $this->walletService->bookingDeduction(
+                    wallet: $lockedWallet, amount: $amount, bookingReference: $sibling->booking_reference,
+                    actor: $user?->email ?? ('USER-'.($user?->id ?? 'SYSTEM')),
+                    metadata: ['booking_id' => $sibling->id, 'trip_reference' => $lead->trip_reference,
+                        'tenant_id' => $sibling->tenant_id, 'idempotency_key' => $idempotencyKey],
+                );
+                $payment = FlightPayment::create([
+                    'tenant_id' => $sibling->tenant_id, 'flight_booking_id' => $sibling->id,
+                    'flight_fare_quote_id' => $sibling->quote_id, 'flight_hold_id' => $sibling->hold_id,
+                    'user_id' => $user?->id ?? $sibling->user_id,
+                    'payer_type' => is_object($lockedWallet->owner_type) ? $lockedWallet->owner_type->value : (string) $lockedWallet->owner_type,
+                    'payer_id' => $lockedWallet->owner_id, 'payment_method' => FlightPaymentMethod::WALLET->value,
+                    'gateway' => 'wallet', 'gateway_transaction_id' => $walletTxn->transaction_id,
+                    'reconciliation_reference' => $walletTxn->transaction_id, 'idempotency_key' => $idempotencyKey,
+                    'amount' => $amount, 'currency' => $currency, 'status' => FlightPaymentStatus::COMPLETED,
+                    'initiated_at' => now(), 'completed_at' => now(),
+                    'gateway_response_metadata' => ['wallet_account' => $lockedWallet->account_number ?? ($lockedWallet->account_identifier ?? 'WALLET'), 'transaction_id' => $walletTxn->transaction_id],
+                ]);
+                $sibling->update([
+                    'payment_status' => PaymentStatus::PAID, 'booking_status' => $this->paidBookingStatus($sibling),
+                    'payment_reference' => $payment->payment_reference, 'confirmed_at' => now(),
+                ]);
+                app(\Modules\Flight\Services\Booking\FlightOfferService::class)->redeemForBooking($sibling);
+                $this->holdService->convertForPaidBooking($sibling);
+                event(new FlightPaymentConfirmed($payment, $sibling));
+                $bookingId = $sibling->id;
+                DB::afterCommit(fn () => $this->issueTicketAfterPayment($bookingId));
+                $firstPayment ??= $payment;
+            }
+            return $firstPayment->refresh();
+        }, 3);
     }
 
     /**
@@ -910,14 +1025,18 @@ class FlightPaymentService
             // User does not have a B2B wallet, fallback to gateway only
         }
 
+        // Only the gateways this agency enabled and finished setting up in
+        // Payment Gateways; its preferred one first. Nothing is assumed.
+        $tenantId = (int) $booking->tenant_id;
         $availableGateways = [];
-        if ($this->gatewayAdapter->isRazorpayConfigured()) {
-            $availableGateways[] = [
-                'id' => 'razorpay',
-                'name' => 'Razorpay',
-                'key_id' => config('payment.gateways.razorpay.key_id'),
-            ];
+        if ($tenantId && $this->directUpi()->isAvailable($tenantId)) {
+            $availableGateways[] = ['id' => 'direct_upi', 'name' => 'UPI (scan QR)', 'key_id' => null];
         }
+        if ($tenantId && ($razorpay = $this->gatewayAdapter->razorpayAccount($tenantId))) {
+            $availableGateways[] = ['id' => 'razorpay', 'name' => 'Cards, UPI & netbanking (Razorpay)', 'key_id' => $razorpay['key_id']];
+        }
+        $preferred = $tenantId ? $this->preferredOnlineGateway($tenantId) : null;
+        usort($availableGateways, fn (array $a, array $b) => ($b['id'] === $preferred) <=> ($a['id'] === $preferred));
         if (app()->environment('local', 'testing')) {
             $availableGateways[] = ['id' => 'mock', 'name' => 'Mock Gateway (Test Driver)', 'key_id' => null];
         }
@@ -1049,6 +1168,7 @@ class FlightPaymentService
                 'fare_id' => $quote->flight_fare_id,
                 'expected_price' => (float) $quote->customer_price,
                 'quantity' => $quantity,
+                'passengers' => data_get($quote->selected_itinerary, 'passengers'),
             ], $booking->tenant);
 
             if (empty($priceCheck['available']) || ! empty($priceCheck['price_changed'])) {
@@ -1063,16 +1183,10 @@ class FlightPaymentService
 
     public function calculateAuthoritativeAmount(FlightBooking $booking): float
     {
-        $baseTotal = (float) $booking->total_amount;
-        $ancillariesTotal = (float) $booking->ancillaries()->sum('price');
-
-        // If booking total already contains ancillaries, use booking total; otherwise add ancillaries
-        $total = $baseTotal;
-        if ($ancillariesTotal > 0 && ! str_contains(json_encode($booking->pricing_breakdown ?? []), 'ancillaries')) {
-            $total += $ancillariesTotal;
-        }
-
-        return round(max(0, $total), 2);
+        // Adding or removing an add-on already changes the booking total
+        // (FlightAncillaryService), so the total is what is owed. Adding the
+        // add-ons again here charged them twice.
+        return round(max(0, (float) $booking->total_amount), 2);
     }
 
     protected function resolveB2BWallet(FlightBooking $booking, array $params = [], ?User $user = null): FlightB2BWallet
@@ -1134,16 +1248,27 @@ class FlightPaymentService
         return app(FlightDirectUpiGateway::class);
     }
 
+    /** Shown to customers when the agency has no usable online gateway. */
+    private const NO_GATEWAY_MESSAGE = 'Online payment is currently unavailable. Please contact the agency to complete your booking; no payment was taken.';
+
     /**
-     * 'auto' lets the server pick the agency's online gateway: Direct UPI when it
-     * is set up (unless Razorpay is marked preferred), otherwise Razorpay. A retry
-     * keeps the gateway of the payment it is resuming.
+     * 'auto' lets the server pick the agency's online gateway, using only the
+     * gateways the agency has enabled AND fully configured in Payment Gateways.
+     * There is no fallback: an enabled-but-incomplete gateway is never swapped
+     * for another one. A replay of the same payment keeps its gateway.
      */
     private function resolveGateway(int $tenantId, array $params, ?string $existingGateway): string
     {
-        $gateway = strtolower($params['gateway'] ?? 'razorpay');
+        // No gateway named: the agency's own choice, never an assumed Razorpay.
+        $gateway = strtolower($params['gateway'] ?? 'auto');
         if ($gateway === 'auto') {
             $gateway = $existingGateway ? strtolower($existingGateway) : $this->preferredOnlineGateway($tenantId);
+            if ($gateway === null) {
+                \Illuminate\Support\Facades\Log::warning('Flight payment blocked: no online gateway is enabled and fully configured for this tenant. Check Settings > Payment Gateways.', [
+                    'tenant_id' => $tenantId,
+                ]);
+                throw new DomainException(self::NO_GATEWAY_MESSAGE);
+            }
         }
         if (! in_array($gateway, ['razorpay', 'mock', 'direct_upi'], true)) {
             throw new DomainException('Unsupported flight payment gateway.');
@@ -1151,27 +1276,42 @@ class FlightPaymentService
         if ($gateway === 'mock' && ! app()->environment('local', 'testing')) {
             throw new DomainException('Mock payments are disabled outside local and test environments.');
         }
-        if ($gateway === 'razorpay' && ! app()->environment('local', 'testing')
-            && ! \Modules\Payment\Models\TenantPaymentGatewayConfig::query()->withoutGlobalScopes()
-                ->where('tenant_id', $tenantId)->where('provider', 'razorpay')->where('enabled', true)->exists()) {
-            throw new DomainException('Online payment is not enabled for this agency.');
+        if ($gateway === 'razorpay' && ! $this->razorpayAvailable($tenantId)) {
+            throw new DomainException(self::NO_GATEWAY_MESSAGE);
         }
         if ($gateway === 'direct_upi' && ! $this->directUpi()->isAvailable($tenantId)) {
-            throw new DomainException('UPI payment is not set up for this agency.');
+            throw new DomainException(self::NO_GATEWAY_MESSAGE);
         }
 
         return $gateway;
     }
 
-    public function preferredOnlineGateway(int $tenantId): string
+    /**
+     * Razorpay is usable only when the agency enabled it and connected its own
+     * Razorpay account (its own keys, or a Partner client account acc_...).
+     * Same rule as the admin "Check saved configuration" button.
+     */
+    private function razorpayAvailable(int $tenantId): bool
     {
-        if (! $this->directUpi()->isAvailable($tenantId)) {
-            return 'razorpay';
-        }
-        $preferred = \Modules\Payment\Models\TenantPaymentGatewayConfig::query()->withoutGlobalScopes()
-            ->where('tenant_id', $tenantId)->where('enabled', true)->where('preferred', true)->value('provider');
+        return $this->gatewayAdapter->isRazorpayReadyFor($tenantId);
+    }
 
-        return $preferred === 'razorpay' ? 'razorpay' : 'direct_upi';
+    /**
+     * The agency's online gateway for a new payment, or null when none is ready.
+     * With both ready, the one marked "Preferred gateway" wins (Direct UPI if neither is).
+     */
+    public function preferredOnlineGateway(int $tenantId): ?string
+    {
+        $upi = $this->directUpi()->isAvailable($tenantId);
+        $razorpay = $this->razorpayAvailable($tenantId);
+        if ($upi && $razorpay) {
+            $preferred = \Modules\Payment\Models\TenantPaymentGatewayConfig::query()->withoutGlobalScopes()
+                ->where('tenant_id', $tenantId)->where('enabled', true)->where('preferred', true)->value('provider');
+
+            return $preferred === 'razorpay' ? 'razorpay' : 'direct_upi';
+        }
+
+        return $upi ? 'direct_upi' : ($razorpay ? 'razorpay' : null);
     }
 
     /** UPI QR details for the checkout; empty for other gateways. */

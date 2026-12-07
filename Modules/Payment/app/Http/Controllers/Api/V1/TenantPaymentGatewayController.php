@@ -94,12 +94,17 @@ class TenantPaymentGatewayController extends Controller
         ]);
         $branchIds = collect($data['branch_ids'] ?? [])->unique()->values();
         $allowedCredentialKeys = match ($provider) {
-            'razorpay' => ['linked_account_id'],
+            // Own account (key_id, key_secret, webhook_secret) or Partner client account.
+            'razorpay' => ['linked_account_id', 'key_id', 'key_secret', 'webhook_secret'],
             'pinelabs' => ['merchant_id', 'client_id', 'security_token'],
             'direct_upi' => ['base_url', 'api_key', 'merchant_upi_account_id', 'webhook_secret'],
             default => [],
         };
         abort_if(collect(array_keys($data['credentials'] ?? []))->diff($allowedCredentialKeys)->isNotEmpty(), Response::HTTP_UNPROCESSABLE_ENTITY);
+        if ($provider === 'razorpay' && filled(data_get($data, 'credentials.key_id'))) {
+            abort_unless((bool) preg_match('/^rzp_(test|live)_[A-Za-z0-9]+$/', (string) data_get($data, 'credentials.key_id')),
+                Response::HTTP_UNPROCESSABLE_ENTITY, 'Enter a valid Razorpay Key ID (rzp_live_… or rzp_test_…).');
+        }
         if ($provider === 'razorpay' && filled(data_get($data, 'credentials.linked_account_id'))) {
             abort_unless((bool) preg_match('/^acc_[A-Za-z0-9]{14,}$/', (string) data_get($data, 'credentials.linked_account_id')),
                 Response::HTTP_UNPROCESSABLE_ENTITY, 'Enter a valid Razorpay Partner client account ID.');
@@ -156,22 +161,39 @@ class TenantPaymentGatewayController extends Controller
             ->where('tenant_id', $this->tenantId($request))
             ->where('provider', $provider)->firstOrFail();
         $required = match ($provider) {
-            'razorpay' => ['linked_account_id'],
+            'razorpay' => [],
             'pinelabs' => ['merchant_id', 'client_id', 'security_token'],
             'direct_upi' => ['base_url', 'api_key', 'merchant_upi_account_id', 'webhook_secret'],
             default => [],
         };
         $healthy = collect($required)->every(fn ($key) => filled(($config->credentials ?? [])[$key] ?? null));
         if ($provider === 'razorpay') {
-            $healthy = $healthy
-                && (bool) preg_match('/^acc_[A-Za-z0-9]{14,}$/', (string) data_get($config->credentials, 'linked_account_id'))
-                && (bool) config('payment.gateways.razorpay.partner_auth_enabled')
-                && filled(config('payment.gateways.razorpay.key_id'))
-                && filled(config('payment.gateways.razorpay.key_secret'));
+            // Either the agency's own Razorpay account (its own keys and webhook
+            // secret), or a Partner client account the platform acts on.
+            $healthy = $this->ownRazorpayAccount($config) || $this->partnerRazorpayAccount($config);
         }
         $config->update(['last_tested_at' => now(), 'last_test_status' => $healthy ? 'configured' : 'incomplete']);
 
         return ApiResponse::success(['healthy' => $healthy, 'status' => $config->last_test_status]);
+    }
+
+    /** The business's own Razorpay account: Key ID, Key Secret and webhook secret. */
+    private function ownRazorpayAccount(?TenantPaymentGatewayConfig $config): bool
+    {
+        $credentials = (array) ($config?->credentials ?? []);
+
+        return (bool) preg_match('/^rzp_(test|live)_[A-Za-z0-9]+$/', (string) ($credentials['key_id'] ?? ''))
+            && filled($credentials['key_secret'] ?? null)
+            && filled($credentials['webhook_secret'] ?? null);
+    }
+
+    /** A Razorpay Partner client account (acc_...) the platform's Partner keys act on. */
+    private function partnerRazorpayAccount(?TenantPaymentGatewayConfig $config): bool
+    {
+        return (bool) preg_match('/^acc_[A-Za-z0-9]{14,}$/', (string) data_get($config?->credentials, 'linked_account_id'))
+            && (bool) config('payment.gateways.razorpay.partner_auth_enabled')
+            && filled(config('payment.gateways.razorpay.key_id'))
+            && filled(config('payment.gateways.razorpay.key_secret'));
     }
 
     private function tenantId(Request $request): int
@@ -198,9 +220,16 @@ class TenantPaymentGatewayController extends Controller
             'credential_version' => $config?->credential_version,
             'last_tested_at' => $config?->last_tested_at?->toIso8601String(),
             'last_test_status' => $config?->last_test_status,
+            // Own Razorpay account: add this URL as a webhook in that Razorpay
+            // dashboard (events payment.captured, payment.failed, refund.*).
+            'razorpay_mode' => $provider === 'razorpay'
+                ? ($this->ownRazorpayAccount($config) ? 'own' : ($this->partnerRazorpayAccount($config) ? 'partner' : null))
+                : null,
             'webhook_url' => match ($provider) {
                 'direct_upi' => $config ? url('/api/v1/payment-gateways/direct-upi/webhook/'.$config->webhook_key) : null,
-                'razorpay' => url('/api/v1/payment-gateways/razorpay/partner/webhook'),
+                'razorpay' => filled(data_get($config?->credentials, 'key_id'))
+                    ? url('/api/v1/flight/payments/webhook/razorpay')
+                    : url('/api/v1/payment-gateways/razorpay/partner/webhook'),
                 default => null,
             },
         ];

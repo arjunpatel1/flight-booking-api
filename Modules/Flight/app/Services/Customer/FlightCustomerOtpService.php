@@ -126,9 +126,26 @@ class FlightCustomerOtpService
             $challenge->forceFill(['consumed_at' => now()])->save();
 
             $phone = (string) $challenge->phone;
-            $customer = FlightCustomer::query()
+            $claimants = FlightCustomer::query()
+                ->lockForUpdate()
                 ->whereIn('phone', array_unique([$phone, $this->lastTenDigits($phone)]))
-                ->first();
+                ->get();
+
+            // Only an account that has already proven this number by OTP is
+            // its owner's. One that merely typed it at sign-up could belong to
+            // anyone, so it must not be handed to the person proving it now
+            // (whoever made it knows its password and would see their
+            // bookings). It gives the number up and keeps its email login and
+            // the bookings linked to it; the owner gets an account of their own.
+            $customer = $claimants->first(fn (FlightCustomer $claimant) => $claimant->phone_verified_at !== null);
+            foreach ($claimants as $claimant) {
+                if ($claimant->phone_verified_at === null) {
+                    $claimant->forceFill(['phone' => null])->save();
+                    Log::notice('Flight customer gave up an unverified mobile number proven by someone else', [
+                        'flight_customer_id' => $claimant->id,
+                    ]);
+                }
+            }
 
             if (! $customer) {
                 $latestBooking = $this->bookingsForPhone(FlightBooking::query(), $phone)->latest('id')->first();
@@ -143,8 +160,6 @@ class FlightCustomerOtpService
                     'frequent_flyer_number' => FlightCustomer::newFrequentFlyerNumber(),
                     'is_active' => true,
                 ]);
-            } elseif (! $customer->phone_verified_at) {
-                $customer->forceFill(['phone_verified_at' => now()])->save();
             }
 
             return $customer;
@@ -160,26 +175,21 @@ class FlightCustomerOtpService
 
     /**
      * Restrict a booking query to the bookings this customer owns: linked to
-     * the account, made with its email, or made with its OTP-verified mobile.
+     * the account, or made with its OTP-verified mobile.
+     *
+     * A booking's contact email is not proof: account emails are never
+     * verified, so anyone could register with someone else's address and
+     * would then see their bookings, passengers and passport numbers.
      */
     public function ownedBy(Builder $query, FlightCustomer $customer): Builder
     {
-        return $query->where(function (Builder $owned) use ($customer): void {
-            $owned->where('flight_customer_id', $customer->id);
-            if (filled($customer->email)) {
-                $owned->orWhereRaw('LOWER(contact_email) = ?', [Str::lower($customer->email)]);
-            }
-            if ($customer->phone_verified_at && filled($customer->phone)) {
-                $owned->orWhere(fn (Builder $byPhone) => $this->bookingsForPhone($byPhone, (string) $customer->phone));
-            }
-        });
+        return $this->manageableBy($query, $customer);
     }
 
     /**
-     * Stricter than ownedBy(), for actions that move money (cancellation).
-     * The account email is never verified, so anyone could register with
-     * someone else's address; only the account link or an OTP-verified
-     * mobile proves the booking is theirs.
+     * The bookings this customer may view and manage (cancellation moves
+     * money): only the account link or an OTP-verified mobile proves a
+     * booking is theirs.
      */
     public function manageableBy(Builder $query, FlightCustomer $customer): Builder
     {

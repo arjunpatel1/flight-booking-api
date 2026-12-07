@@ -29,3 +29,6 @@ Thumbs.db
 frankenphp
 frankenphp-worker.php
 /storage/nginx
+
+# Postman API testing collections
+/postman/

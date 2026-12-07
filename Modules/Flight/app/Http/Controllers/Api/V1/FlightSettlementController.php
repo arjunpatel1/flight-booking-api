@@ -8,7 +8,6 @@ use Illuminate\Http\Request;
 use Modules\Core\Http\Controllers\Controller;
 use Modules\Flight\Services\Settlement\FlightSettlementService;
 use Modules\Support\ApiResponse;
-use Modules\User\Enums\DefaultRole;
 
 class FlightSettlementController extends Controller
 {
@@ -36,15 +35,10 @@ class FlightSettlementController extends Controller
 
         $isAuthorized = false;
         if (method_exists($user, 'hasAnyRole')) {
-            // The real role names (DefaultRole) use underscores; the hyphenated
-            // 'super-admin' / 'agency-admin' never existed, so Flight Admins
-            // and super admins were refused.
-            $isAuthorized = $user->hasAnyRole([
-                DefaultRole::SuperAdmin->value,
-                DefaultRole::Admin->value,
-                DefaultRole::FlightAdmin->value,
-                'finance',
-            ]);
+            // Every agency administrator role (Tenant Administrator included,
+            // which was missing here), plus finance staff.
+            $isAuthorized = \Modules\Flight\Http\Middleware\EnsureFlightAgencyAdmin::allows($user)
+                || $user->hasAnyRole(['finance']);
         } elseif (method_exists($user, 'hasRole')) {
             $isAuthorized = $user->hasRole('admin') || $user->hasRole('finance');
         }

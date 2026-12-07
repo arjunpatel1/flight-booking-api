@@ -17,17 +17,31 @@ class UserSeeder extends Seeder
      */
     public function run(): void
     {
-        User::query()
-            ->updateOrCreate(
-                ['username' => 'admin'],
-                [
-                    'name' => 'Myteknoland',
-                    'email' => 'admin@myteknoland.com',
-                    'password' => 12345678,
-                    'gender' => GenderType::Male,
-                    'is_active' => true,
-                ])
-            ->syncRoles([DefaultRole::SuperAdmin->value]);
+        // Created once and never overwritten: re-running the seeder must not
+        // reset the platform Super Admin's password to a known value. A new
+        // install uses SEED_ADMIN_PASSWORD, or a random one shown once here.
+        $admin = User::query()->where('username', 'admin')->first();
+        if (! $admin) {
+            $password = (string) env('SEED_ADMIN_PASSWORD', '');
+            $generated = $password === '';
+            if ($generated) {
+                $password = Str::password(20);
+            }
+
+            $admin = User::query()->create([
+                'username' => 'admin',
+                'name' => 'Myteknoland',
+                'email' => 'admin@myteknoland.com',
+                'password' => $password,
+                'gender' => GenderType::Male,
+                'is_active' => true,
+            ]);
+
+            if ($generated) {
+                $this->command?->warn("Super Admin 'admin' created with password: {$password} (change it after first login).");
+            }
+        }
+        $admin->syncRoles([DefaultRole::SuperAdmin->value]);
 
         if (! NexDine::seedDemoData()) {
             return;

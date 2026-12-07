@@ -7,6 +7,8 @@ use DomainException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Modules\Flight\Http\Middleware\EnsureFlightAgencyAdmin;
+use Modules\Flight\Http\Middleware\EnsureFlightBookingAccess;
 use Modules\Flight\Models\FlightBooking;
 use Modules\Flight\Services\Ticketing\FlightTicketingService;
 use Modules\Saas\Support\TenantContext;
@@ -107,50 +109,36 @@ class FlightTicketController extends Controller
 
     protected function resolveBooking(Request $request, string $identifier, ?int $tenantId): FlightBooking
     {
-        $query = FlightBooking::where(function ($q) use ($identifier) {
-            $q->where('booking_reference', $identifier)
-              ->orWhere('id', is_numeric($identifier) ? (int) $identifier : 0);
-        });
+        // The booking EnsureFlightBookingAccess cleared this request for. There
+        // is no fallback: a booking that isn't found is "not found", never
+        // another booking (or another agency's) relabelled with this reference.
+        $booking = $request->attributes->get(EnsureFlightBookingAccess::ATTRIBUTE);
 
-        if ($tenantId) {
-            $query->where('tenant_id', $tenantId);
-        }
+        if (! $booking instanceof FlightBooking) {
+            $query = FlightBooking::where(function ($q) use ($identifier) {
+                $q->where('booking_reference', $identifier)
+                  ->orWhere('id', is_numeric($identifier) ? (int) $identifier : 0);
+            });
 
-        $booking = $query->first();
-
-        if (! $booking) {
-            // Graceful fallback for client-simulated bookings or PNR lookups
-            $fallback = FlightBooking::where('pnr', $identifier)
-                ->orWhere('supplier_pnr', $identifier)
-                ->first();
-
-            if (! $fallback) {
-                $fallback = FlightBooking::latest('id')->first();
+            if ($tenantId) {
+                $query->where('tenant_id', $tenantId);
             }
 
-            if ($fallback) {
-                $booking = clone $fallback;
-                $booking->booking_reference = $identifier;
-                if ($request->has('pnr') && filled($request->input('pnr'))) {
-                    $booking->pnr = $request->input('pnr');
-                    $booking->supplier_pnr = $request->input('pnr');
-                }
-            } else {
-                abort(404, 'Booking not found');
-            }
+            $booking = $query->first();
         }
+
+        abort_unless($booking instanceof FlightBooking, 404, 'Booking not found');
 
         // Enforce user authorization: If authenticated non-admin user, must own the booking
         $user = $request->user();
         if ($user && $booking->user_id) {
-            $isStaffOrAdmin = method_exists($user, 'hasAnyRole')
-                // Real role names (DefaultRole); the hyphenated ones never existed,
-                // so agency staff were refused tickets booked by a colleague.
-                ? $user->hasAnyRole([
-                    DefaultRole::SuperAdmin->value, DefaultRole::Admin->value, DefaultRole::FlightAdmin->value,
+            // Agency administrators (Tenant Administrator included) open any of
+            // their agency's tickets; the access check already limited partners
+            // to their own bookings.
+            $isStaffOrAdmin = EnsureFlightAgencyAdmin::allows($user)
+                || (method_exists($user, 'hasAnyRole') && $user->hasAnyRole([
                     DefaultRole::FlightDistributor->value, DefaultRole::FlightAgent->value,
-                ])
-                : false;
+                ]));
 
             if (! $isStaffOrAdmin && (int) $booking->user_id !== (int) $user->id) {
                 abort(403, 'Unauthorized access to this booking ticket.');

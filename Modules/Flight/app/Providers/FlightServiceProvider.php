@@ -25,6 +25,20 @@ class FlightServiceProvider extends ServiceProvider
             fn (\Modules\Saas\Models\Tenant $tenant) => app(\Modules\Flight\Listeners\SeedTenantFlightCatalog::class)->handle($tenant)
         );
 
+        // A B2B partner who changes their login email in My Account: the
+        // agency's record of them follows, so the two don't drift apart
+        // (B2B-017). Only when they were the same address — a contact email
+        // the agency set on purpose is left alone.
+        \Modules\User\Models\User::updated(function (\Modules\User\Models\User $user) {
+            if (! $user->wasChanged('email')) {
+                return;
+            }
+            \Modules\Flight\Models\FlightAgent::query()->withoutGlobalScopes()
+                ->where('user_id', $user->id)
+                ->where('email', $user->getOriginal('email'))
+                ->update(['email' => $user->email]);
+        });
+
         $this->registerCustomerRateLimits();
 
         if ($this->app->runningInConsole()) {
@@ -33,6 +47,8 @@ class FlightServiceProvider extends ServiceProvider
                 \Modules\Flight\Console\ExpireFlightHolds::class,
                 \Modules\Flight\Console\RepairPaidHoldSeats::class,
                 \Modules\Flight\Console\RecountRouteSeats::class,
+                \Modules\Flight\Console\AuditWalletBalances::class,
+                \Modules\Flight\Console\ReconcileFlightPayments::class,
             ]);
             $this->app->booted(function ($app) {
                 $schedule = $app[\Illuminate\Console\Scheduling\Schedule::class];
@@ -43,6 +59,11 @@ class FlightServiceProvider extends ServiceProvider
                 // Timed-out fare locks put their seats back on sale.
                 $schedule->command(\Modules\Flight\Console\ExpireFlightHolds::class)
                     ->everyMinute()
+                    ->withoutOverlapping();
+                // Paid online but the site never heard (browser closed, webhook
+                // lost): ask the agency's own gateway and finish those bookings.
+                $schedule->command(\Modules\Flight\Console\ReconcileFlightPayments::class)
+                    ->everyFiveMinutes()
                     ->withoutOverlapping();
             });
         }

@@ -110,4 +110,8 @@ return Application::configure(basePath: dirname(__DIR__))
             }
         });
     })
-    ->create();
+    ->create()
+    // resources/lang exists (old copies of User module text), which makes Laravel
+    // read translations from there and skip lang/, leaving keys such as
+    // "auth.logout" untranslated. Use lang/ explicitly.
+    ->useLangPath(dirname(__DIR__).'/lang');

@@ -56,10 +56,39 @@ class FlightBookingService
             throw new DomainException('Each flight in the trip needs its own fare quote.');
         }
 
+        // One key for the whole trip; each flight is stored as "<key>:<leg>".
+        // A repeated request (double click, retry after a timeout) gets the
+        // trip that was already created instead of a second set of bookings.
+        $tripKey = trim((string) ($shared['idempotency_key'] ?? ''));
+
         // Discounts are per booking; splitting one across a trip's flights is not supported yet.
         unset($shared['meta']['flight_offer_code'], $shared['meta']['flight_discount_id'], $shared['idempotency_key']);
 
-        return DB::transaction(function () use ($legs, $shared, $tenant, $user) {
+        if ($tripKey !== '') {
+            $existingLead = FlightBooking::where('idempotency_key', $tripKey . ':1')
+                ->forTenant($tenant?->id)
+                ->first();
+            if ($existingLead && $existingLead->trip_reference) {
+                // Same rule as a single booking: only the same requester's
+                // retry of the same trip gets it back.
+                $sameQuote = $existingLead->quote
+                    && hash_equals((string) $existingLead->quote->quote_id, (string) ($legs[0]['quote_id'] ?? ''));
+                if (! $sameQuote || (int) ($existingLead->user_id ?? 0) !== (int) ($user?->id ?? $existingLead->quote?->user_id ?? 0)) {
+                    throw new DomainException('This idempotency key was already used for a different booking. Use a new key.');
+                }
+
+                return [
+                    'trip_reference' => $existingLead->trip_reference,
+                    'bookings'       => FlightBooking::where('trip_reference', $existingLead->trip_reference)
+                        ->forTenant($tenant?->id)
+                        ->with(['passengers', 'quote', 'hold'])
+                        ->orderBy('trip_leg')
+                        ->get(),
+                ];
+            }
+        }
+
+        return DB::transaction(function () use ($legs, $shared, $tenant, $user, $tripKey) {
             do {
                 $tripReference = 'TRP-' . strtoupper(Str::random(10));
             } while (FlightBooking::query()->where('trip_reference', $tripReference)->exists());
@@ -68,8 +97,9 @@ class FlightBookingService
             foreach ($legs as $index => $leg) {
                 $bookings->push($this->createBooking(array_merge($shared, [
                     'quote_id'       => $leg['quote_id'],
-                    'trip_reference' => $tripReference,
-                    'trip_leg'       => $index + 1,
+                    'trip_reference'  => $tripReference,
+                    'trip_leg'        => $index + 1,
+                    'idempotency_key' => $tripKey !== '' ? $tripKey . ':' . ($index + 1) : null,
                 ]), $tenant, $user));
             }
 
@@ -94,6 +124,20 @@ class FlightBookingService
                 ->first();
 
             if ($existing) {
+                // A retry gets its own booking back. A key is only a label the
+                // client picks, so it must not hand someone else's booking (its
+                // passengers and passports, and a fresh access token) to whoever
+                // repeats it: the retry must be for the same quote, by the same
+                // signed-in user (or a guest again).
+                $sameQuote = $existing->quote
+                    && hash_equals((string) $existing->quote->quote_id, (string) ($input['quote_id'] ?? $input['quote_reference'] ?? ''));
+                // The booking was saved with the requester, or the quote's
+                // owner for a guest (see $userId below), so compare the same.
+                $sameRequester = (int) ($existing->user_id ?? 0) === (int) ($user?->id ?? $existing->quote?->user_id ?? 0);
+                if (! $sameQuote || ! $sameRequester) {
+                    throw new DomainException('This idempotency key was already used for a different booking. Use a new key.');
+                }
+
                 return $existing;
             }
         }
@@ -104,9 +148,21 @@ class FlightBookingService
             throw new DomainException('Quote reference (quote_id) is required to create a booking.');
         }
 
-        $quote = FlightFareQuote::where('quote_id', $quoteIdentifier)
-            ->orWhere('id', is_numeric($quoteIdentifier) ? (int) $quoteIdentifier : 0)
-            ->first();
+        // Only by its QUOTE-… reference (never the sequential row id) and only
+        // a quote of this agency (B2B-003). A signed-in user (a B2B agent) may
+        // only book a quote they made themselves. Guest checkout sends no
+        // staff login (the site strips it from booking calls even when the
+        // quote was made with one), so there the unguessable reference — which
+        // no other user can read any more — is the key.
+        $quote = FlightFareQuote::where('quote_id', (string) $quoteIdentifier)->first();
+        if ($quote && $tenant && (int) $quote->tenant_id !== (int) $tenant->id) {
+            $quote = null;
+        }
+        if ($quote && $user && ! \Modules\Flight\Services\Hold\FlightHoldService::canUseRecord(
+            $quote->user_id ? (int) $quote->user_id : null, $quote->tenant_id, $user
+        )) {
+            $quote = null;
+        }
 
         // The price always comes from a server-issued quote; the browser never
         // supplies the amount.
@@ -141,20 +197,25 @@ class FlightBookingService
             $flightOffer = $flightOfferService->validateCode($quote->quote_id, (string) $offerCode, filled($discountId) ? (int) $discountId : null);
         }
 
-        // 3. Validate Linked Hold (if present)
+        // 3. Validate the seat hold. It is what took the seats off sale, so a
+        // booking without a live one would sell seats the flight may not have.
         $hold = null;
         if ($quote->hold_id || $quote->hold_reference) {
             $hold = FlightHold::where('id', $quote->hold_id)
                 ->orWhere('hold_id', $quote->hold_reference)
                 ->first();
+        }
 
-            if ($hold && $hold->isExpired()) {
-                throw new DomainException('The temporary seat hold linked to this quote has expired.');
-            }
+        if (! $hold) {
+            throw new DomainException('This fare has no seat hold. Please select the flight again.');
+        }
 
-            if ($hold && $hold->status !== HoldStatus::ACTIVE) {
-                throw new DomainException("Seat hold is not active (current status: {$hold->status->value}).");
-            }
+        if ($hold->isExpired()) {
+            throw new DomainException('The temporary seat hold linked to this quote has expired.');
+        }
+
+        if ($hold->status !== HoldStatus::ACTIVE) {
+            throw new DomainException("Seat hold is not active (current status: {$hold->status->value}).");
         }
 
         // 4. Validate Passenger Rules
@@ -166,11 +227,16 @@ class FlightBookingService
         $adultCount = 0;
         $childCount = 0;
         $infantCount = 0;
-        $isInternational = (bool) ($input['is_international'] ?? false);
+        // International is decided by the flight's own airports, so passport
+        // details can't be skipped by leaving the flag off (as B2B already does).
+        $isInternational = (bool) ($input['is_international'] ?? false) || $this->quoteIsInternational($quote);
+        // Ages and passport validity count on the day of travel, not today.
+        $travelDate = $this->quoteTravelDate($quote);
 
         foreach ($passengersData as $idx => $pax) {
             $typeStr = strtoupper($pax['passenger_type'] ?? 'ADULT');
             $type = PassengerType::tryFrom($typeStr) ?? PassengerType::ADULT;
+            $label = 'Passenger #' . ($idx + 1);
 
             if ($type === PassengerType::ADULT) {
                 $adultCount++;
@@ -180,17 +246,26 @@ class FlightBookingService
                 $infantCount++;
             }
 
-            // DOB and age validation
+            // A child's or infant's fare depends on their age, so it must be proven.
+            if (empty($pax['date_of_birth']) && $type !== PassengerType::ADULT) {
+                throw new DomainException("{$label} is a {$type->value}, so a date of birth is required.");
+            }
+
             if (! empty($pax['date_of_birth'])) {
-                $dob = Carbon::parse($pax['date_of_birth']);
-                $age = $dob->age;
-
-                if ($type === PassengerType::CHILD && ($age < 2 || $age >= 12)) {
-                    throw new DomainException("Passenger #" . ($idx + 1) . " is marked as CHILD but age ({$age}) is outside the 2–11 range.");
+                $dob = Carbon::parse($pax['date_of_birth'])->startOfDay();
+                if ($dob->gt($travelDate)) {
+                    throw new DomainException("{$label}'s date of birth is after the travel date.");
                 }
+                $age = (int) $dob->diffInYears($travelDate);
 
+                if ($type === PassengerType::ADULT && $age < 12) {
+                    throw new DomainException("{$label} is marked as ADULT but will be {$age} on the travel date; adults must be 12 or older.");
+                }
+                if ($type === PassengerType::CHILD && ($age < 2 || $age >= 12)) {
+                    throw new DomainException("{$label} is marked as CHILD but will be {$age} on the travel date, outside the 2–11 range.");
+                }
                 if ($type === PassengerType::INFANT && $age >= 2) {
-                    throw new DomainException("Passenger #" . ($idx + 1) . " is marked as INFANT but age ({$age}) is 2 or older.");
+                    throw new DomainException("{$label} is marked as INFANT but will be {$age} on the travel date; infants must be under 2.");
                 }
             }
 
@@ -200,12 +275,11 @@ class FlightBookingService
                 if (empty($pax['passport_number'])) {
                     throw new DomainException("Passport number is required for international passenger #" . ($idx + 1) . ".");
                 }
-
-                if (! empty($pax['passport_expiry'])) {
-                    $expiry = Carbon::parse($pax['passport_expiry']);
-                    if ($expiry->isPast()) {
-                        throw new DomainException("Passport for passenger #" . ($idx + 1) . " has expired ({$pax['passport_expiry']}).");
-                    }
+                if (empty($pax['passport_expiry'])) {
+                    throw new DomainException("Passport expiry date is required for international passenger #" . ($idx + 1) . ".");
+                }
+                if (Carbon::parse($pax['passport_expiry'])->startOfDay()->lt($travelDate)) {
+                    throw new DomainException("{$label}'s passport expires ({$pax['passport_expiry']}) before the travel date.");
                 }
             }
         }
@@ -216,6 +290,26 @@ class FlightBookingService
 
         if ($infantCount > $adultCount) {
             throw new DomainException("Number of infants ({$infantCount}) cannot exceed number of accompanying adults ({$adultCount}).");
+        }
+
+        // The passengers must be exactly the ones the quote was priced for:
+        // otherwise a 1-seat price could be booked for 9 travellers.
+        $quotedMix = \Modules\Flight\Services\Hold\FlightHoldService::passengerMix(data_get($quote->selected_itinerary, 'passengers'));
+        if ($quotedMix !== null) {
+            if ($quotedMix['adults'] !== $adultCount || $quotedMix['children'] !== $childCount || $quotedMix['infants'] !== $infantCount) {
+                throw new DomainException(sprintf(
+                    'This fare was priced for %d adult(s), %d child(ren) and %d infant(s), but %d, %d and %d were entered. Please search again with the right travellers.',
+                    $quotedMix['adults'], $quotedMix['children'], $quotedMix['infants'], $adultCount, $childCount, $infantCount
+                ));
+            }
+        } else {
+            // Older quotes priced every traveller (infants included) as one
+            // seat: the quote's quantity, or else the seats its hold took.
+            $quotedQuantity = data_get($quote->selected_itinerary, 'quantity') ?? $hold?->quantity;
+            $quotedQuantity = $quotedQuantity !== null ? max(1, (int) $quotedQuantity) : null;
+            if ($quotedQuantity !== null && count($passengersData) !== $quotedQuantity) {
+                throw new DomainException("This fare was priced for {$quotedQuantity} traveller(s), but " . count($passengersData) . ' were entered. Please search again with the right travellers.');
+            }
         }
 
         // 5. Tenant and User Scoping
@@ -232,11 +326,48 @@ class FlightBookingService
             throw new DomainException('Primary contact email is required.');
         }
 
+        // "Once per customer" offers: a guest is recognised by their mobile
+        // number or customer account, not only by a staff login.
+        if ($flightOffer || $automaticDiscount) {
+            app(FlightOfferService::class)->assertCustomerMayUseFor(
+                $quote->tenant_id ? (int) $quote->tenant_id : null,
+                $flightOffer['code'] ?? null,
+                isset($automaticDiscount['id']) ? (int) $automaticDiscount['id'] : null,
+                $userId ? (int) $userId : null,
+                isset($input['flight_customer_id']) ? (int) $input['flight_customer_id'] : null,
+                $contactPhone,
+            );
+        }
+
         // 7. Atomic Booking Creation
         return DB::transaction(function () use (
             $input, $tenantId, $userId, $quote, $hold, $passengersData,
             $adultCount, $childCount, $infantCount, $contactName, $contactEmail, $contactPhone, $isInternational, $flightOffer, $automaticDiscount
         ) {
+            // One quote (and its held seats) makes one booking (B2B-005). The
+            // quote row is locked so two requests at once can't both pass;
+            // a cancelled or failed booking frees the quote again.
+            FlightFareQuote::whereKey($quote->id)->lockForUpdate()->first();
+            $alreadyBooked = FlightBooking::query()
+                ->where('quote_id', $quote->id)
+                ->whereNotIn('booking_status', [BookingStatus::CANCELLED->value, BookingStatus::FAILED->value])
+                ->value('booking_reference');
+            if ($alreadyBooked) {
+                throw new DomainException("This fare has already been booked as {$alreadyBooked}. Open it from your bookings, or search again for a new booking.");
+            }
+
+            // Held seats are sold once: several quotes made from one hold
+            // can't each become a booking for the same seats.
+            FlightHold::whereKey($hold->id)->lockForUpdate()->first();
+            $holdBooked = FlightBooking::query()
+                ->withoutGlobalScopes()
+                ->where('hold_id', $hold->id)
+                ->whereNotIn('booking_status', [BookingStatus::CANCELLED->value, BookingStatus::FAILED->value])
+                ->value('booking_reference');
+            if ($holdBooked) {
+                throw new DomainException("These held seats have already been booked as {$holdBooked}. Open it from your bookings, or search again for a new booking.");
+            }
+
             $pricingBreakdown = $quote->pricing_breakdown ?? [];
             $bookingTotal = (float) $quote->customer_price;
             $bookingMeta = $input['meta'] ?? [];
@@ -255,9 +386,9 @@ class FlightBookingService
                 $bookingMeta['flight_offer_code'] = $flightOffer['code'];
             }
 
-            $bookingPnr = ! empty($input['pnr'])
-                ? strtoupper($input['pnr'])
-                : ($quote->selected_itinerary['pnr'] ?? $quote->selected_itinerary['pnr_number'] ?? null);
+            // The PNR comes from the flight itself (supplier or route), or from
+            // staff via assignPnr(); never from whoever makes the booking.
+            $bookingPnr = $quote->selected_itinerary['pnr'] ?? $quote->selected_itinerary['pnr_number'] ?? null;
             $bookingPnr = $bookingPnr ?: $this->resolveRoutePnr($quote);
             $supplierCode = strtoupper((string) ($quote->supplier_code ?? 'INTERNAL'));
             // Admin-managed route fares are stored with supplier_code=DIRECT.
@@ -356,9 +487,8 @@ class FlightBookingService
                 SendFlightExtraBaggageAlertJob::dispatch($booking->id)->afterCommit();
             }
 
-            // Track coupon and automatic discount usage only after the booking
-            // has been created successfully, in the same transaction.
-            app(FlightOfferService::class)->redeemForBooking($booking);
+            // Coupon and discount uses are counted when the booking is paid
+            // (FlightPaymentService), so unpaid bookings can't use them up.
 
             $loadedBooking = $booking->load(['passengers', 'quote', 'hold', 'flightInventory']);
             event(new \Modules\Flight\Events\FlightBookingCreated($loadedBooking));
@@ -589,7 +719,8 @@ class FlightBookingService
         $priceCheck = $this->holdService->revalidatePrice([
             'fare_id'        => $quote->flight_fare_id,
             'expected_price' => (float) $quote->customer_price,
-            'quantity'       => max(1, (int) $hold->quantity),
+            'quantity'       => max(1, (int) data_get($quote->selected_itinerary, 'quantity', $hold->quantity)),
+            'passengers'     => data_get($quote->selected_itinerary, 'passengers'),
         ], $quote->tenant);
 
         if (empty($priceCheck['available']) || ! empty($priceCheck['price_changed'])) {
@@ -668,11 +799,44 @@ class FlightBookingService
     }
 
     /** Cancel a booking nothing was paid for: no refund, just free the held seats. */
+    /** The quoted flight leaves one country for another (from its airports). */
+    private function quoteIsInternational(FlightFareQuote $quote): bool
+    {
+        $inventory = $quote->flight_inventory_id
+            ? \Modules\Flight\Models\FlightInventory::query()->withoutGlobalScopes()->find($quote->flight_inventory_id)
+            : null;
+        if (! $inventory) {
+            return false;
+        }
+
+        $countries = \Modules\Flight\Models\FlightAirport::withoutGlobalScopes()
+            ->whereIn('id', [$inventory->origin_airport_id, $inventory->destination_airport_id])
+            ->pluck('country_code', 'id');
+        $from = strtoupper((string) $countries->get($inventory->origin_airport_id));
+        $to = strtoupper((string) $countries->get($inventory->destination_airport_id));
+
+        return $from !== '' && $to !== '' && $from !== $to;
+    }
+
+    /** The day the quoted flight departs; today when the quote doesn't say. */
+    private function quoteTravelDate(FlightFareQuote $quote): Carbon
+    {
+        $itinerary = (array) ($quote->selected_itinerary ?? []);
+        $date = data_get($itinerary, 'departure_date') ?: data_get($itinerary, 'departure.date');
+
+        try {
+            return $date ? Carbon::parse((string) $date)->startOfDay() : Carbon::today();
+        } catch (\Throwable) {
+            return Carbon::today();
+        }
+    }
+
     public function cancelUnpaidBooking(FlightBooking $booking, string $reason): FlightBooking
     {
         // State machine check: cannot cancel from CANCELLED, FAILED, COMPLETED
         $booking->transitionTo(BookingStatus::CANCELLED, $reason);
         $booking->save();
+        app(FlightOfferService::class)->releaseForBooking($booking);
 
         // Release linked hold if still active
         if ($booking->hold_id || $booking->hold_reference) {

@@ -17,12 +17,16 @@ use Modules\Flight\Http\Controllers\Api\V1\FlightCommissionRuleController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightB2BController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightWalletController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightSubscriptionController;
+use Modules\Flight\Http\Controllers\Api\V1\FlightWalletTopUpController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightSearchController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightBookingSettingsController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightHoldController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightBookingController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightAncillaryController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightPaymentController;
+use Modules\Flight\Http\Controllers\Api\V1\FlightReportController;
+use Modules\Flight\Http\Controllers\Api\V1\FlightCustomerAdminController;
+use Modules\Flight\Http\Controllers\Api\V1\FlightInvoiceController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightOfferController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightTicketController;
 use Modules\Flight\Http\Controllers\Api\V1\FlightServicingController;
@@ -51,6 +55,8 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
         // wrong guesses per code.
         Route::post('/customer-auth/otp/request', [FlightCustomerAuthController::class, 'requestOtp'])->middleware('throttle:10,1');
         Route::post('/customer-auth/otp/verify', [FlightCustomerAuthController::class, 'verifyOtp'])->middleware('throttle:10,1');
+        // Forgot password: a code from /otp/request proves the mobile number.
+        Route::post('/customer-auth/password/reset', [FlightCustomerAuthController::class, 'resetPassword'])->middleware('throttle:10,1');
 
         Route::get('/booking-options/resolve', [FlightFareController::class, 'resolveBookingOption']);
 
@@ -78,11 +84,12 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
         // Phase 12: Public/Guest Price Check, Inventory Hold & Quotes
         Route::post('/price-check', [FlightHoldController::class, 'priceCheck']);
         Route::post('/inventory/check', [FlightHoldController::class, 'inventoryCheck']);
-        Route::post('/holds', [FlightHoldController::class, 'createHold']);
-        Route::get('/holds/{identifier}', [FlightHoldController::class, 'getHold']);
-        Route::post('/holds/{identifier}/release', [FlightHoldController::class, 'releaseHold']);
-        Route::post('/quotes', [FlightHoldController::class, 'createQuote']);
-        Route::get('/quotes/{identifier}', [FlightHoldController::class, 'getQuote']);
+        Route::post('/holds', [FlightHoldController::class, 'createHold'])->middleware('throttle:30,1');
+        Route::get('/holds/{identifier}', [FlightHoldController::class, 'getHold'])->middleware('throttle:120,1');
+        // Opaque HOLD-/QUOTE- references only, owner-checked, rate limited per IP.
+        Route::post('/holds/{identifier}/release', [FlightHoldController::class, 'releaseHold'])->middleware('throttle:30,1');
+        Route::post('/quotes', [FlightHoldController::class, 'createQuote'])->middleware('throttle:30,1');
+        Route::get('/quotes/{identifier}', [FlightHoldController::class, 'getQuote'])->middleware('throttle:120,1');
         Route::get('/offers', [FlightOfferController::class, 'index']);
         Route::post('/offers/validate', [FlightOfferController::class, 'validateCode']);
 
@@ -115,6 +122,8 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
             Route::get('/bookings/{identifier}/ticket', [FlightTicketController::class, 'showTicket']);
             Route::get('/bookings/{identifier}/eticket/download', [FlightTicketController::class, 'downloadEticket']);
             Route::get('/bookings/{identifier}/eticket/preview', [FlightTicketController::class, 'previewEticket']);
+            // GST invoice of a paid booking.
+            Route::get('/bookings/{identifier}/invoice', [FlightInvoiceController::class, 'show'])->middleware('throttle:30,1');
         });
     });
 
@@ -144,11 +153,24 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
     Route::get('/customer-auth/bookings', [FlightCustomerAuthController::class, 'bookings'])
         ->middleware('auth:sanctum')
         ->withoutMiddleware(['auth', EnsureAuthenticatedTenant::class]);
+    // The signed-in customer's own profile and password.
+    Route::get('/customer-auth/profile', [FlightCustomerAuthController::class, 'profile'])
+        ->middleware('auth:sanctum')
+        ->withoutMiddleware(['auth', EnsureAuthenticatedTenant::class]);
+    Route::put('/customer-auth/profile', [FlightCustomerAuthController::class, 'updateProfile'])
+        ->middleware(['auth:sanctum', 'throttle:20,1'])
+        ->withoutMiddleware(['auth', EnsureAuthenticatedTenant::class]);
+    Route::put('/customer-auth/password', [FlightCustomerAuthController::class, 'changePassword'])
+        ->middleware(['auth:sanctum', 'throttle:10,1'])
+        ->withoutMiddleware(['auth', EnsureAuthenticatedTenant::class]);
     Route::get('/customer-auth/bookings/{identifier}/ticket', [FlightCustomerAuthController::class, 'downloadBookingTicket'])
         ->middleware('auth:sanctum')
         ->withoutMiddleware(['auth', EnsureAuthenticatedTenant::class]);
     Route::get('/customer-auth/bookings/{identifier}/ticket/preview', [FlightCustomerAuthController::class, 'previewBookingTicket'])
         ->middleware('auth:sanctum')
+        ->withoutMiddleware(['auth', EnsureAuthenticatedTenant::class]);
+    Route::get('/customer-auth/bookings/{identifier}/invoice', [FlightInvoiceController::class, 'showForCustomer'])
+        ->middleware(['auth:sanctum', 'throttle:30,1'])
         ->withoutMiddleware(['auth', EnsureAuthenticatedTenant::class]);
     Route::get('/customer-auth/bookings/{identifier}/cancellation-quote', [FlightCustomerAuthController::class, 'cancellationQuote'])
         ->middleware('auth:sanctum')
@@ -268,6 +290,18 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
     Route::get('/commission/logs', [FlightCommissionRuleController::class, 'logs']);
     });
 
+    // Sales reports and customers (agency administrators; the Super Admin per chosen tenant).
+    Route::middleware(EnsureFlightAgencyAdmin::class)->group(function () {
+        Route::get('/customers', [FlightCustomerAdminController::class, 'index'])->middleware('throttle:60,1');
+        Route::get('/customers/export', [FlightCustomerAdminController::class, 'export'])->middleware('throttle:20,1');
+        Route::get('/customers/{key}', [FlightCustomerAdminController::class, 'show'])->middleware('throttle:60,1');
+        Route::get('/reports', [FlightReportController::class, 'index'])->middleware('throttle:60,1');
+        Route::get('/reports/profit', [FlightReportController::class, 'profit'])->middleware('throttle:60,1');
+        Route::get('/reports/export/{section}', [FlightReportController::class, 'export'])
+            ->whereIn('section', ['daily', 'channels', 'tax', 'agents', 'routes', 'refunds', 'profit'])
+            ->middleware('throttle:30,1');
+    });
+
     // â”€â”€ Phase 8: B2B Distributor + Agent Network â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     Route::middleware('tenant.feature:flight_b2b_network')->group(function () {
     Route::get('/b2b/hierarchy', [FlightB2BController::class, 'hierarchy']);
@@ -282,8 +316,8 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
     Route::post('/b2b/distributors/{id}/credit-limit', [FlightB2BController::class, 'adjustCreditLimit']);
 
     // Distributor: Agents, Wallet & Inventory
-    Route::get('/b2b/distributor/{distributorId}/agents', [FlightB2BController::class, 'indexAgents']);
-    Route::post('/b2b/distributor/{distributorId}/agents', [FlightB2BController::class, 'storeAgent']);
+    Route::get('/b2b/distributor/{distributorId}/agents', [FlightB2BController::class, 'indexAgents'])->whereNumber('distributorId');
+    Route::post('/b2b/distributor/{distributorId}/agents', [FlightB2BController::class, 'storeAgent'])->whereNumber('distributorId');
     Route::get('/b2b/distributor/{id}/wallet', [FlightB2BController::class, 'distributorWallet']);
     Route::get('/b2b/distributor/{id}/inventory', [FlightB2BController::class, 'distributorInventory']);
 
@@ -302,10 +336,21 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
 
     // â”€â”€ Phase 20: B2B Booking Workspace â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     Route::get('/b2b/workspace', [FlightB2BController::class, 'workspace']);
+    Route::middleware('tenant.feature:flight_wallet')->group(function () {
+        Route::get('/b2b/wallet/top-ups/options', [FlightWalletTopUpController::class, 'options']);
+        Route::post('/b2b/wallet/top-ups', [FlightWalletTopUpController::class, 'start'])->middleware('throttle:10,1');
+        Route::post('/b2b/wallet/top-ups/{uuid}/verify', [FlightWalletTopUpController::class, 'verify'])->whereUuid('uuid')->middleware('throttle:20,1');
+        Route::get('/b2b/wallet/top-ups/{uuid}/status', [FlightWalletTopUpController::class, 'status'])->whereUuid('uuid')->middleware('throttle:30,1');
+    });
     Route::get('/b2b/bookings', [FlightB2BController::class, 'b2bBookings']);
     Route::post('/b2b/bookings', [FlightB2BController::class, 'b2bCreateBooking']);
+    Route::post('/b2b/trips', [FlightB2BController::class, 'b2bCreateTripBooking']);
     Route::get('/b2b/inventory', [FlightB2BController::class, 'b2bInventory']);
+    // The partner's own wallet statement (and CSV export): their wallet only.
+    Route::get('/b2b/wallet/statement', [FlightB2BController::class, 'b2bWalletStatement'])->middleware('throttle:60,1');
     Route::post('/b2b/bookings/{identifier}/pay-wallet', [FlightB2BController::class, 'b2bPayWallet']);
+    // What cancelling would cost / refund, shown to the agent before they confirm.
+    Route::get('/b2b/bookings/{identifier}/cancellation-quote', [FlightB2BController::class, 'b2bCancellationQuote']);
     Route::post('/b2b/bookings/{identifier}/cancel', [FlightB2BController::class, 'b2bCancelBooking']);
     });
 

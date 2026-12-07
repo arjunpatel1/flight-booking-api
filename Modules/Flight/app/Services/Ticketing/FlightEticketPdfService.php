@@ -4,6 +4,8 @@ namespace Modules\Flight\Services\Ticketing;
 
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
+use Modules\Flight\Enums\FlightPaymentMethod;
+use Modules\Flight\Enums\FlightPaymentStatus;
 use Modules\Flight\Models\FlightBooking;
 use Modules\Flight\Services\Branding\FlightTenantBrand;
 use Modules\Saas\Models\Tenant;
@@ -490,7 +492,7 @@ class FlightEticketPdfService
         <div class="meta-grid">
             <div class="meta-col">
                 <div><span>PASSENGER:</span> <span class="bold">{$paxFullName} ({$paxType})</span></div>
-                <div><span>BOOKING REFERENCE:</span> <span class="bold">{$pnr}</span></div>
+                <div><span>PNR / AIRLINE REF:</span> <span class="bold">{$pnr}</span></div>
                 <div><span>TICKET NUMBER:</span> <span class="bold">{$ticketNumber}</span></div>
             </div>
             <div class="meta-col right">
@@ -585,7 +587,7 @@ class FlightEticketPdfService
                     <span>{$paymentMode}</span>
                 </div>
                 <div class="finance-row">
-                    <span>Reference:</span>
+                    <span>Booking reference:</span>
                     <span>{$bookingRef}</span>
                 </div>
             </div>
@@ -881,13 +883,42 @@ HTML;
             'baggage' => $baggageParts ? implode(' / ', $baggageParts) : 'As per fare rules',
             'fare_basis' => $fareBasis !== '' ? $upper($fareBasis) : $dash,
             'booking_status' => $bookingStatus ?: $dash,
-            'payment_mode' => $paymentStatus === 'PAID' ? 'Paid online' : ($paymentStatus !== '' ? ucfirst(strtolower($paymentStatus)) : $dash),
+            'payment_mode' => $paymentStatus === 'PAID'
+                ? $this->paidVia($booking)
+                : ($paymentStatus !== '' ? ucfirst(strtolower($paymentStatus)) : $dash),
             'agency_name' => $agency['name'],
             'agency_email' => $agency['email'],
             'agency_phone' => $agency['phone'],
             'manage_url' => $agency['manage_url'],
             'manage_label' => $agency['manage_label'],
         ];
+    }
+
+    /**
+     * How a paid booking was paid, from its latest completed payment, e.g. a
+     * B2B agent's wallet is "B2B wallet", not "Paid online".
+     */
+    private function paidVia(FlightBooking $booking): string
+    {
+        try {
+            $payment = $booking->payments()
+                ->where('status', FlightPaymentStatus::COMPLETED->value)
+                ->latest('id')
+                ->first();
+        } catch (Throwable) {
+            $payment = null;
+        }
+
+        $method = strtoupper((string) ($payment?->payment_method ?? ''));
+        $gateway = strtolower((string) ($payment?->gateway ?? ''));
+
+        return match (true) {
+            $method === FlightPaymentMethod::WALLET->value || $gateway === 'wallet' => 'B2B wallet',
+            $method === FlightPaymentMethod::UPI->value || $gateway === 'direct_upi' => 'UPI',
+            $method === FlightPaymentMethod::CARD->value => 'Card',
+            $gateway === 'razorpay' => 'Online (Razorpay)',
+            default => 'Paid online',
+        };
     }
 
     /**

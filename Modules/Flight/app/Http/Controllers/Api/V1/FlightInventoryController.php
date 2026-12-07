@@ -91,7 +91,8 @@ class FlightInventoryController extends Controller
                 'cabins.*.baggage_policy' => ['nullable', 'array'],
             ]);
 
-            $common['tenant_id'] = $common['tenant_id'] ?? $tenantId;
+            // Always the signed-in admin's own agency (a Super Admin's chosen one).
+            $common['tenant_id'] = $tenantId;
             $common['flight_number'] = strtoupper($common['flight_number']);
             $flightClean = preg_replace('/[^A-Za-z0-9]/', '', $common['flight_number']);
 
@@ -200,7 +201,9 @@ class FlightInventoryController extends Controller
             'base_price' => ['required', 'numeric', 'min:0'],
         ]);
 
-        $validated['tenant_id'] = $validated['tenant_id'] ?? $tenantId;
+        // Always the signed-in admin's own agency (a Super Admin's chosen one);
+        // a tenant_id sent in the request can't place records in another agency.
+        $validated['tenant_id'] = $tenantId;
         $validated['cabin_class'] = strtoupper($validated['cabin_class']);
         $validated['flight_number'] = strtoupper($validated['flight_number']);
 

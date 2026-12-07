@@ -225,6 +225,69 @@ class FlightOfferService
         return $redemptions >= (int) $offer->per_customer_limit;
     }
 
+    /**
+     * The booking's offers, checked for this traveller before it is saved. A
+     * guest has no login, so "per customer" also counts paid bookings made
+     * with the same mobile number or customer account.
+     */
+    public function assertCustomerMayUseFor(?int $tenantId, ?string $couponCode, ?int $discountId, ?int $userId, ?int $flightCustomerId, ?string $contactPhone): void
+    {
+        $coupon = filled($couponCode)
+            ? FlightCoupon::query()->forTenant($tenantId)->whereRaw('LOWER(code) = ?', [mb_strtolower(trim((string) $couponCode))])->first()
+            : null;
+        $discount = $discountId ? FlightDiscount::query()->forTenant($tenantId)->find($discountId) : null;
+
+        $this->assertCustomerMayUse($coupon, $discount, $userId, $flightCustomerId, $contactPhone);
+    }
+
+    protected function assertCustomerMayUse(?FlightOffer $coupon, ?FlightOffer $discount, ?int $userId, ?int $flightCustomerId, ?string $contactPhone): void
+    {
+        $digits = substr(preg_replace('/\D+/', '', (string) $contactPhone), -10);
+        $phoneSql = "SUBSTR(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(b.contact_phone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', ''), -10)";
+
+        foreach (array_filter([$coupon, $discount]) as $offer) {
+            if (! $offer->per_customer_limit) {
+                continue;
+            }
+
+            $used = DB::table('flight_offer_redemptions as r')
+                ->join('flight_bookings as b', 'b.id', '=', 'r.booking_id')
+                ->where('r.offer_type', $offer->kind())
+                ->where('r.offer_id', $offer->id)
+                ->where(function ($same) use ($userId, $flightCustomerId, $digits, $phoneSql): void {
+                    $same->whereRaw('1 = 0');
+                    if ($userId) {
+                        $same->orWhere('r.user_id', $userId);
+                    }
+                    if ($flightCustomerId) {
+                        $same->orWhere('b.flight_customer_id', $flightCustomerId);
+                    }
+                    if (strlen($digits) === 10) {
+                        $same->orWhereRaw("{$phoneSql} = ?", [$digits]);
+                    }
+                })
+                ->distinct()
+                ->count('r.booking_id');
+
+            if ($used >= (int) $offer->per_customer_limit) {
+                throw new DomainException('You have already used this offer the maximum number of times.');
+            }
+        }
+    }
+
+    /** A cancelled booking gives its coupon and discount uses back. */
+    public function releaseForBooking(FlightBooking $booking): void
+    {
+        foreach (DB::table('flight_offer_redemptions')->where('booking_id', $booking->id)->get() as $redemption) {
+            $model = $redemption->offer_type === 'coupon' ? FlightCoupon::class : FlightDiscount::class;
+            $offer = $model::query()->withoutGlobalScopes()->find($redemption->offer_id);
+            if ($offer && (int) $offer->used > 0) {
+                $offer->decrement('used');
+            }
+        }
+        DB::table('flight_offer_redemptions')->where('booking_id', $booking->id)->delete();
+    }
+
     protected function matchesFlightConditions(FlightOffer $offer, FlightFareQuote $quote): bool
     {
         $conditions = (array) ($offer->conditions ?? []);

@@ -3,11 +3,15 @@
 namespace Modules\Flight\Services\Notification\Channels;
 
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Str;
 use Modules\Flight\Models\FlightBooking;
 use Modules\Flight\Services\Notification\Templates\FlightNotificationTemplateManager;
-use Throwable;
 
+/**
+ * SMS booking messages. No SMS provider is connected yet, so a message
+ * is never reported as sent: it is recorded as not sent, with its text, and is
+ * not retried. Connecting a provider means calling it in send() and returning
+ * success only when the provider accepts the message.
+ */
 class FlightSmsChannel implements FlightNotificationChannelInterface
 {
     public function __construct(
@@ -20,7 +24,8 @@ class FlightSmsChannel implements FlightNotificationChannelInterface
         if (strlen($cleanPhone) < 7) {
             return [
                 'success'            => false,
-                'provider'           => 'sms_mock',
+                'retryable'          => false,
+                'provider'           => null,
                 'provider_reference' => null,
                 'status'             => 'FAILED',
                 'error'              => "Invalid phone recipient for SMS: {$recipient}",
@@ -28,47 +33,25 @@ class FlightSmsChannel implements FlightNotificationChannelInterface
             ];
         }
 
-        $rendered = $this->templateManager->render($template, $data);
-        $messageText = $rendered['text'];
-        $smsRef = 'SMS-' . strtoupper(Str::random(12));
+        $messageText = $this->templateManager->render($template, $data)['text'];
 
-        try {
-            $provider = config('services.sms.provider', 'mock_sms');
+        Log::info("FlightSmsChannel: not sent to {$recipient}, no SMS provider is connected", [
+            'template' => $template,
+        ]);
 
-            // If a real SMS gateway is configured (e.g. twilio, msg91), invoke here.
-            // In absence or testing environment, safely fallback to mock provider.
-            Log::info("FlightSmsChannel: Dispatching SMS to {$recipient} via {$provider}", [
-                'reference' => $smsRef,
-                'template'  => $template,
-                'preview'   => Str::limit($messageText, 50),
-            ]);
-
-            return [
-                'success'            => true,
-                'provider'           => $provider,
-                'provider_reference' => $smsRef,
-                'status'             => 'SENT',
-                'error'              => null,
-                'metadata'           => [
-                    'channel'    => 'sms',
-                    'recipient'  => $recipient,
-                    'text'       => $messageText,
-                    'message_id' => $smsRef,
-                ],
-            ];
-        } catch (Throwable $e) {
-            Log::warning("FlightSmsChannel: SMS dispatch failed to {$recipient}", [
-                'error' => $e->getMessage(),
-            ]);
-
-            return [
-                'success'            => false,
-                'provider'           => config('services.sms.provider', 'mock_sms'),
-                'provider_reference' => $smsRef,
-                'status'             => 'FAILED',
-                'error'              => $e->getMessage(),
-                'metadata'           => ['channel' => 'sms', 'recipient' => $recipient],
-            ];
-        }
+        return [
+            'success'            => false,
+            // Retrying can't help until a provider is connected.
+            'retryable'          => false,
+            'provider'           => null,
+            'provider_reference' => null,
+            'status'             => 'NOT_SENT',
+            'error'              => 'Not sent: no SMS provider is connected.',
+            'metadata'           => [
+                'channel'   => 'sms',
+                'recipient' => $recipient,
+                'text'      => $messageText,
+            ],
+        ];
     }
 }

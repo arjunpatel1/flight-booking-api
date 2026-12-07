@@ -20,6 +20,22 @@ class FlightHoldController extends Controller
         protected FlightHoldService $holdService
     ) {}
 
+    /**
+     * "<what failed>: <reason>" for business-rule errors the customer or agent
+     * should read; database and programming errors are logged and never shown
+     * (they would expose SQL and file paths).
+     */
+    protected function failure(\Throwable $e, string $what, int $status): JsonResponse
+    {
+        if ($e instanceof \PDOException || ! ($e instanceof \RuntimeException || $e instanceof \DomainException)) {
+            report($e);
+
+            return ApiResponse::errors(null, "{$what}. Please try again.", $status >= 500 ? $status : 500);
+        }
+
+        return ApiResponse::errors(null, "{$what}: {$e->getMessage()}", $status);
+    }
+
     protected function resolveTenant(Request $request): ?Tenant
     {
         $tenantId = $request->user()?->tenant_id ?? auth()->user()?->tenant_id;
@@ -66,7 +82,7 @@ class FlightHoldController extends Controller
 
             return ApiResponse::success($result, 'Flight price verified successfully.');
         } catch (Exception $e) {
-            return ApiResponse::errors(null, 'Price validation failed: ' . $e->getMessage(), 500);
+            return $this->failure($e, 'Price validation failed', 500);
         }
     }
 
@@ -100,7 +116,7 @@ class FlightHoldController extends Controller
 
             return ApiResponse::success($result, 'Flight inventory is available.');
         } catch (Exception $e) {
-            return ApiResponse::errors(null, 'Inventory check failed: ' . $e->getMessage(), 500);
+            return $this->failure($e, 'Inventory check failed', 500);
         }
     }
 
@@ -128,6 +144,9 @@ class FlightHoldController extends Controller
             $tenant = $this->resolveTenant($request);
             $user = $request->user();
 
+            // Who is holding, for the per-visitor cap on signed-out holds.
+            $validated['requester_hash'] = hash('sha256', 'flight-hold|' . $request->ip());
+
             $hold = $this->holdService->createHold($validated, $tenant, $user);
 
             return ApiResponse::success([
@@ -143,7 +162,7 @@ class FlightHoldController extends Controller
                 'created_at'        => $hold->created_at->toIso8601String(),
             ], 'Inventory hold created successfully.', 201);
         } catch (Exception $e) {
-            return ApiResponse::errors(null, 'Hold creation failed: ' . $e->getMessage(), 422);
+            return $this->failure($e, 'Hold creation failed', 422);
         }
     }
 
@@ -154,10 +173,8 @@ class FlightHoldController extends Controller
     public function getHold(Request $request, string $identifier): JsonResponse
     {
         try {
-            $hold = FlightHold::with(['flightInventory', 'flightFare.fareFamily', 'user'])
-                ->where('hold_id', $identifier)
-                ->orWhere('id', $identifier)
-                ->firstOrFail();
+            $hold = $this->holdService->findHoldForRequester($identifier, $request->user())
+                ->load(['flightInventory', 'flightFare.fareFamily']);
 
             if ($hold->status === HoldStatus::ACTIVE && $hold->expires_at->isPast()) {
                 $this->holdService->releaseHold($hold->id, 'TTL Expiry');
@@ -189,7 +206,7 @@ class FlightHoldController extends Controller
                 ],
             ], 'Hold retrieved successfully.');
         } catch (Exception $e) {
-            return ApiResponse::errors(null, 'Hold not found: ' . $e->getMessage(), 404);
+            return ApiResponse::errors(null, 'Hold not found.', 404);
         }
     }
 
@@ -199,11 +216,27 @@ class FlightHoldController extends Controller
      */
     public function releaseHold(Request $request, string $identifier): JsonResponse
     {
+        $user = $request->user();
         try {
-            $reason = $request->input('reason', 'User released hold');
-            $user = $request->user();
+            // Only the requester's own hold, by its HOLD-… reference (B2B-001).
+            $hold = $this->holdService->findHoldForRequester($identifier, $user);
+        } catch (Exception) {
+            return ApiResponse::errors(null, 'Hold not found.', 404);
+        }
 
-            $hold = $this->holdService->releaseHold($identifier, $reason, $user?->id);
+        // Seats that already belong to a booking are its to keep until it is
+        // paid, cancelled or the hold runs out; they can't be released here.
+        $bookingReference = \Modules\Flight\Models\FlightBooking::query()
+            ->where('hold_id', $hold->id)
+            ->whereNotIn('booking_status', ['CANCELLED', 'FAILED'])
+            ->value('booking_reference');
+        if ($bookingReference) {
+            return ApiResponse::errors(null, "These seats belong to booking {$bookingReference} and can't be released here.", 409);
+        }
+
+        try {
+            $reason = mb_substr((string) $request->input('reason', 'User released hold'), 0, 255);
+            $hold = $this->holdService->releaseHold($hold->id, $reason, $user?->id);
 
             return ApiResponse::success([
                 'hold_id' => $hold->hold_id,
@@ -211,7 +244,9 @@ class FlightHoldController extends Controller
                 'message' => 'Seats released and restored to available inventory.',
             ], 'Hold released successfully.');
         } catch (Exception $e) {
-            return ApiResponse::errors(null, 'Failed to release hold: ' . $e->getMessage(), 422);
+            report($e);
+
+            return ApiResponse::errors(null, 'The seats could not be released. Please try again.', 422);
         }
     }
 
@@ -266,11 +301,19 @@ class FlightHoldController extends Controller
             'flight_fare_id'  => 'nullable|integer',
             'hold_id'         => 'nullable',
             'quantity'        => 'nullable|integer|min:1|max:9',
+            // Passenger mix: priced per type, seats = adults + children.
+            'passengers'          => 'nullable|array',
+            'passengers.adults'   => 'required_with:passengers|integer|min:1|max:9',
+            'passengers.children' => 'nullable|integer|min:0|max:8',
+            'passengers.infants'  => 'nullable|integer|min:0|max:9',
             'expected_price'  => 'nullable|numeric|min:0',
             'departure_date'  => 'nullable|date_format:Y-m-d',
             'idempotency_key' => 'nullable|string|max:100',
             'search_context'  => 'nullable|array',
         ]);
+        if ((int) data_get($validated, 'passengers.adults', 0) + (int) data_get($validated, 'passengers.children', 0) > 9) {
+            return ApiResponse::errors(null, 'Adults and children together can take at most 9 seats.', 422);
+        }
 
         try {
             $tenant = $this->resolveTenant($request);
@@ -293,7 +336,7 @@ class FlightHoldController extends Controller
                 'remaining_seconds' => $quote->remaining_seconds,
             ], 'Fare quote created successfully.', 201);
         } catch (Exception $e) {
-            return ApiResponse::errors(null, 'Quote creation failed: ' . $e->getMessage(), 422);
+            return $this->failure($e, 'Quote creation failed', 422);
         }
     }
 
@@ -304,7 +347,7 @@ class FlightHoldController extends Controller
     public function getQuote(Request $request, string $identifier): JsonResponse
     {
         try {
-            $quote = $this->holdService->getQuote($identifier);
+            $quote = $this->holdService->getQuote($identifier, $request->user());
 
             return ApiResponse::success([
                 'quote_id'          => $quote->quote_id,
@@ -323,7 +366,7 @@ class FlightHoldController extends Controller
                 'remaining_seconds' => $quote->remaining_seconds,
             ], 'Fare quote retrieved successfully.');
         } catch (Exception $e) {
-            return ApiResponse::errors(null, 'Quote not found: ' . $e->getMessage(), 404);
+            return ApiResponse::errors(null, 'Quote not found.', 404);
         }
     }
 }

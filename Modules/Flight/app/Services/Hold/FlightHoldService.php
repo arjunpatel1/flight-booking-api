@@ -31,6 +31,79 @@ class FlightHoldService
     ) {}
 
     /**
+     * The passenger mix of a quote request ({adults, children, infants}), or
+     * null when the caller only sent a quantity (older clients).
+     *
+     * @return array{adults: int, children: int, infants: int}|null
+     */
+    public static function passengerMix(mixed $passengers): ?array
+    {
+        if (! is_array($passengers)) {
+            return null;
+        }
+
+        $mix = [
+            'adults'   => max(0, (int) ($passengers['adults'] ?? 0)),
+            'children' => max(0, (int) ($passengers['children'] ?? 0)),
+            'infants'  => max(0, (int) ($passengers['infants'] ?? 0)),
+        ];
+
+        return $mix['adults'] + $mix['children'] + $mix['infants'] > 0 ? $mix : null;
+    }
+
+    /**
+     * Base fare (before taxes and markups) for one passenger type. Child and
+     * infant fares come from what the agency entered on the route for this
+     * fare family (saved on the fare as metadata.pax_prices); a fare saved
+     * before those were synced falls back to the adult fare.
+     */
+    public static function paxBaseFare(FlightFare $fare, string $type): float
+    {
+        $adult = (float) ($fare->supplier_fare ?? ($fare->base_fare ?? 0));
+        if ($type === 'adult') {
+            return $adult;
+        }
+
+        $value = data_get($fare->metadata, "pax_prices.{$type}");
+
+        return is_numeric($value) && (float) $value >= 0 ? (float) $value : $adult;
+    }
+
+    /**
+     * A hold or quote opened through the public endpoints. Only the opaque
+     * reference (HOLD-… / QUOTE-…) is accepted, never the sequential row id,
+     * and a record made by a signed-in user is visible only to that user or
+     * the agency's administrators. Anyone else gets "not found".
+     */
+    public static function canUseRecord(?int $ownerId, ?int $recordTenantId, $user): bool
+    {
+        if ($ownerId === null) {
+            // Guest checkout: the unguessable reference is the only key.
+            return true;
+        }
+        if (! $user) {
+            return false;
+        }
+        if ((int) $user->id === $ownerId) {
+            return true;
+        }
+
+        return \Modules\Flight\Http\Middleware\EnsureFlightAgencyAdmin::allows($user)
+            && ((method_exists($user, 'isSuperAdmin') && $user->isSuperAdmin())
+                || (int) ($user->tenant_id ?? 0) === (int) $recordTenantId);
+    }
+
+    public function findHoldForRequester(string $reference, $user): FlightHold
+    {
+        $hold = FlightHold::where('hold_id', $reference)->first();
+        if (! $hold || ! self::canUseRecord($hold->user_id ? (int) $hold->user_id : null, $hold->tenant_id, $user)) {
+            throw (new \Illuminate\Database\Eloquent\ModelNotFoundException())->setModel(FlightHold::class);
+        }
+
+        return $hold;
+    }
+
+    /**
      * Revalidate fare, taxes, markups and final customer price.
      * Detects stale prices and informs the client.
      */
@@ -123,6 +196,40 @@ class FlightHoldService
         $unitPrice = $breakdown['final_customer_price'];
         $totalCustomerPrice = round($unitPrice * $quantity, 2);
 
+        // Priced per passenger type when the mix is known: the child and infant
+        // fares are the ones the agency entered on the route (fare metadata
+        // pax_prices). Infants sit on a lap, so `quantity` stays the seat count.
+        $passengerPrices = null;
+        $mix = self::passengerMix($input['passengers'] ?? null);
+        if ($mix !== null) {
+            $passengerPrices = [];
+            $totalCustomerPrice = 0.0;
+            foreach (['adult' => $mix['adults'], 'child' => $mix['children'], 'infant' => $mix['infants']] as $type => $count) {
+                if ($count < 1) {
+                    continue;
+                }
+                $typeBase = self::paxBaseFare($fare, $type);
+                $typeBreakdown = $type === 'adult' ? $breakdown : $this->pricingEngine->calculate(array_merge($pricingInput, [
+                    'supplier_fare' => $typeBase,
+                    // Same tax rate as the adult fare (the route's GST %).
+                    'taxes'         => $basePrice > 0 ? round((float) ($fare->taxes ?? 0) * $typeBase / $basePrice, 2) : 0.0,
+                ]));
+                $typeUnit = (float) $typeBreakdown['final_customer_price'];
+                $passengerPrices[$type] = [
+                    'count'           => $count,
+                    'base_fare'       => $typeBase,
+                    // Per traveller, so a summary can show base / taxes / fee lines.
+                    'taxes'           => round((float) ($typeBreakdown['taxes'] ?? 0) + (float) ($typeBreakdown['gst'] ?? 0) + (float) ($typeBreakdown['supplier_fees'] ?? 0), 2),
+                    'convenience_fee' => round((float) ($typeBreakdown['convenience_fee'] ?? 0), 2),
+                    'unit'            => $typeUnit,
+                    'subtotal'        => round($typeUnit * $count, 2),
+                ];
+                $totalCustomerPrice += $typeUnit * $count;
+            }
+            $totalCustomerPrice = round($totalCustomerPrice, 2);
+            $breakdown['passenger_prices'] = $passengerPrices;
+        }
+
         $priceChanged = false;
         $priceDifference = 0.0;
 
@@ -143,6 +250,7 @@ class FlightHoldService
             'total_price'          => $totalCustomerPrice,
             'currency'             => $fare->currency ?? 'INR',
             'quantity'             => $quantity,
+            'passenger_prices'     => $passengerPrices,
             'fare_id'              => $fare->id,
             'inventory_id'         => $fare->flight_inventory_id,
             'fare_family'          => [
@@ -328,6 +436,24 @@ class FlightHoldService
                 }
                 $departureDate = $input['departure_date'] ?? null;
 
+                // A signed-out visitor may hold one booking's worth of seats
+                // per flight at a time, so a script can't take a flight off
+                // sale with repeated holds. Agents and staff are not capped.
+                $requester = $input['requester_hash'] ?? null;
+                if (! $user && $requester) {
+                    $cap = max(1, (int) config('flight.guest_held_seats_per_flight', 9));
+                    $alreadyHeld = (int) FlightHold::query()
+                        ->where('flight_inventory_id', $inventory->id)
+                        ->whereNull('user_id')
+                        ->where('status', HoldStatus::ACTIVE)
+                        ->where('expires_at', '>', Carbon::now())
+                        ->where('meta->requester', $requester)
+                        ->sum('quantity');
+                    if ($alreadyHeld + $quantity > $cap) {
+                        throw new RuntimeException("You already have seats held on this flight. Finish or cancel that booking first (at most {$cap} seats at a time).");
+                    }
+                }
+
                 $fare = null;
                 if ($fareId) {
                     $fare = FlightFare::find($fareId);
@@ -387,6 +513,7 @@ class FlightHoldService
                         'fare_code'     => $fare?->fare_code,
                         'contact_email' => $input['contact_email'] ?? null,
                         'contact_phone' => $input['contact_phone'] ?? null,
+                        'requester'     => $input['requester_hash'] ?? null,
                     ],
                 ]);
 
@@ -449,11 +576,15 @@ class FlightHoldService
      * A booking was paid: its seats stay taken for good. Payment can succeed after
      * the hold ended (timer ran out, or a failed attempt was retried), when its
      * seats have already gone back on sale, so those are taken again here.
+     *
+     * With $allOrNothing, seats that can't all be retaken are not taken at all
+     * and false is returned: the payment can then be refunded instead of
+     * confirming a booking the flight has no room for.
      */
-    public function convertForPaidBooking(\Modules\Flight\Models\FlightBooking $booking): void
+    public function convertForPaidBooking(\Modules\Flight\Models\FlightBooking $booking, bool $allOrNothing = false): bool
     {
         if (! $booking->hold_id && ! $booking->hold_reference) {
-            return;
+            return true;
         }
 
         $hold = FlightHold::where('id', $booking->hold_id)
@@ -461,13 +592,16 @@ class FlightHoldService
             ->lockForUpdate()
             ->first();
         if (! $hold || $hold->status === HoldStatus::CONVERTED) {
-            return;
+            return true;
         }
 
         if ($hold->status !== HoldStatus::ACTIVE) {
             $inventory = FlightInventory::lockForUpdate()->find($hold->flight_inventory_id);
             $date = $this->seatPool->holdDate($hold, $booking);
             $seats = $inventory ? min((int) $hold->quantity, $this->seatPool->available($inventory, $date)) : 0;
+            if ($allOrNothing && $seats < (int) $hold->quantity) {
+                return false;
+            }
             if ($seats > 0) {
                 $this->seatPool->take($inventory, $date, $seats);
             }
@@ -483,6 +617,8 @@ class FlightHoldService
 
         $hold->status = HoldStatus::CONVERTED;
         $hold->save();
+
+        return true;
     }
 
     /**
@@ -530,6 +666,8 @@ class FlightHoldService
         $idempotencyKey = $input['idempotency_key'] ?? null;
         if ($idempotencyKey) {
             $existingQuote = FlightFareQuote::where('idempotency_key', $idempotencyKey)
+                // A retry of the same requester's own quote only.
+                ->when($user, fn ($query) => $query->where('user_id', $user->id), fn ($query) => $query->whereNull('user_id'))
                 ->where('status', 'ACTIVE')
                 ->where('expires_at', '>', Carbon::now())
                 ->first();
@@ -539,24 +677,80 @@ class FlightHoldService
             }
         }
 
+        // A quote is only ever priced for seats already held: the hold is what
+        // takes them off sale, so a quote without one could sell seats the
+        // flight doesn't have.
         $holdId = $input['hold_id'] ?? null;
-        $hold = null;
-        if ($holdId) {
-            $hold = FlightHold::where('id', $holdId)->orWhere('hold_id', $holdId)->first();
+        if (blank($holdId)) {
+            throw new RuntimeException('Please select the flight again: its seats must be held before a price can be confirmed.');
+        }
+        // Only the requester's own hold, by its HOLD-… reference.
+        try {
+            $hold = $this->findHoldForRequester((string) $holdId, $user);
+        } catch (\Illuminate\Database\Eloquent\ModelNotFoundException) {
+            throw new RuntimeException('The seat hold was not found. Please select the flight again.');
+        }
+        if (! $hold->isActive()) {
+            throw new RuntimeException('The seat hold has ended. Please select the flight again.');
         }
 
-        $fareId = $input['fare_id'] ?? ($hold?->flight_fare_id ?? null);
-        $fare = FlightFare::with(['fareFamily', 'flightInventory.airline', 'flightInventory.originAirport', 'flightInventory.destinationAirport'])
-            ->find($fareId) ?? FlightFare::with(['fareFamily', 'flightInventory.airline', 'flightInventory.originAirport', 'flightInventory.destinationAirport'])->first();
+        $fareId = $input['fare_id'] ?? ($input['flight_fare_id'] ?? ($hold->flight_fare_id ?? null));
+        $fare = $fareId
+            ? FlightFare::with(['fareFamily', 'flightInventory.airline', 'flightInventory.originAirport', 'flightInventory.destinationAirport'])->find($fareId)
+            : null;
+        if (! $fare) {
+            throw new RuntimeException('The requested flight fare could not be found.');
+        }
+        if ($hold->flight_fare_id && (int) $hold->flight_fare_id !== (int) $fare->id) {
+            throw new RuntimeException('The seat hold is for a different fare. Please select the flight again.');
+        }
+        // The held seats belong to one flight; the quote must be for that flight.
+        if ((int) $hold->flight_inventory_id !== (int) $fare->flight_inventory_id) {
+            throw new RuntimeException('The seat hold is for a different flight. Please select the flight again.');
+        }
+
+        // ...and for the date those seats were taken on.
+        $heldDate = data_get($hold->meta, 'departure_date') ?: null;
+        $requestedDate = filled($input['departure_date'] ?? null) ? (string) $input['departure_date'] : null;
+        if ($requestedDate !== null && $heldDate !== null && Carbon::parse($requestedDate)->toDateString() !== Carbon::parse($heldDate)->toDateString()) {
+            throw new RuntimeException('The seat hold is for a different travel date. Please select the flight again.');
+        }
+        if ($requestedDate !== null && $heldDate === null) {
+            throw new RuntimeException('The seat hold has no travel date. Please select the flight again.');
+        }
+        $input['departure_date'] = $requestedDate ?? $heldDate;
 
         $inventory = $fare->flightInventory;
-        $quantity = max(1, (int) ($input['quantity'] ?? ($hold?->quantity ?? 1)));
+
+        // A past date, or one inside the agency's minimum notice, can't be sold.
+        if ($inventory && ! $this->isBookingWindowOpen($inventory, $input['departure_date'])) {
+            throw new RuntimeException('This travel date can no longer be booked. Please choose a later date.');
+        }
+
+        // With a passenger mix, seats = adults + children (infants sit on a
+        // lap) and each type is priced at its own fare.
+        $mix = self::passengerMix($input['passengers'] ?? null);
+        if ($mix !== null) {
+            if ($mix['adults'] < 1) {
+                throw new RuntimeException('At least one adult is required.');
+            }
+            if ($mix['infants'] > $mix['adults']) {
+                throw new RuntimeException('Each infant must travel with an adult.');
+            }
+            $quantity = $mix['adults'] + $mix['children'];
+        } else {
+            $quantity = max(1, (int) ($input['quantity'] ?? ($hold?->quantity ?? 1)));
+        }
+        if ($hold && (int) $hold->quantity < $quantity) {
+            throw new RuntimeException("The seat hold covers {$hold->quantity} seat(s) but {$quantity} are needed. Please select the flight again.");
+        }
 
         // Compute pricing
         $priceCheck = $this->revalidatePrice([
             'fare_id'        => $fare->id,
             'expected_price' => $input['expected_price'] ?? null,
             'quantity'       => $quantity,
+            'passengers'     => $mix,
         ], $tenant);
 
         if (! $priceCheck['available']) {
@@ -591,6 +785,9 @@ class FlightHoldService
             ],
             'cabin_class'     => $fare->cabin_class,
             'quantity'        => $quantity,
+            // Present only for quotes priced per passenger type; booking must
+            // then carry exactly these passengers.
+            'passengers'      => $mix,
         ];
 
         $fareDetails = [
@@ -626,11 +823,13 @@ class FlightHoldService
     /**
      * Retrieve a quote and verify its active status.
      */
-    public function getQuote(string $quoteIdentifier): FlightFareQuote
+    public function getQuote(string $quoteIdentifier, $user = null): FlightFareQuote
     {
-        $quote = FlightFareQuote::where('quote_id', $quoteIdentifier)
-            ->orWhere('id', $quoteIdentifier)
-            ->firstOrFail();
+        // QUOTE-… reference only (never the row id), and only for its owner.
+        $quote = FlightFareQuote::where('quote_id', $quoteIdentifier)->first();
+        if (! $quote || ! self::canUseRecord($quote->user_id ? (int) $quote->user_id : null, $quote->tenant_id, $user)) {
+            throw (new \Illuminate\Database\Eloquent\ModelNotFoundException())->setModel(FlightFareQuote::class);
+        }
 
         if ($quote->status === 'ACTIVE' && $quote->expires_at->isPast()) {
             $quote->update(['status' => 'EXPIRED']);

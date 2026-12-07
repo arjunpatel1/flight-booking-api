@@ -45,7 +45,6 @@ class FlightBookingController extends Controller
     {
         $validated = $request->validate([
             'quote_id'                             => 'required_without:quote_reference|string',
-            'pnr'                                  => 'nullable|string|max:50',
             'total_amount'                         => 'nullable|numeric',
             'currency'                             => 'nullable|string|max:10',
             'flight_inventory_id'                  => 'nullable',
@@ -54,7 +53,22 @@ class FlightBookingController extends Controller
             ...$this->travellerAndContactRules(),
         ]);
 
+        $validated['meta'] = $this->publicMeta($validated);
+
         return $this->createBookingFrom($request, $validated);
+    }
+
+    /**
+     * The only notes a public booking may carry: the coupon code and the
+     * automatic discount. Agent, commission and channel details are set by the
+     * B2B endpoints alone; a wallet payment would otherwise credit a
+     * commission the booker wrote here themselves.
+     */
+    private function publicMeta(array $validated): array
+    {
+        return collect((array) ($validated['meta'] ?? []))
+            ->only(['flight_offer_code', 'flight_discount_id'])
+            ->all();
     }
 
     /** Passengers, contact and options: the same for a single booking and a trip. */
@@ -105,6 +119,7 @@ class FlightBookingController extends Controller
         try {
             $tenant = $this->resolveTenant($request);
             $shared = collect($validated)->except('legs')->all();
+            $shared['meta'] = $this->publicMeta($validated);
             $customer = $request->user('sanctum');
             if ($customer instanceof FlightCustomer) {
                 $shared['flight_customer_id'] = $customer->id;

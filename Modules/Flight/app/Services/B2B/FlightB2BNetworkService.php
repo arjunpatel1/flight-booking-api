@@ -26,6 +26,28 @@ class FlightB2BNetworkService
     ) {}
 
     /**
+     * A new partner's starting money is a ledger top-up (OPENING-…), not a
+     * balance written straight onto the wallet, so the wallet statement and
+     * the ledger always add up to the balance (B2B-008).
+     */
+    private function postOpeningBalance(FlightB2BWallet $wallet, float $amount): void
+    {
+        $amount = round($amount, 2);
+        if ($amount <= 0) {
+            return;
+        }
+
+        app(\Modules\Flight\Services\Wallet\FlightWalletLedgerService::class)->recharge(
+            wallet: $wallet,
+            amount: $amount,
+            reference: 'OPENING-' . $wallet->owner_type . '-' . $wallet->owner_id,
+            actor: auth()->user()?->email ?? 'agency',
+            contraAccount: 'SYSTEM:OPENING_BALANCE',
+            description: 'Opening balance when the partner was added',
+        );
+    }
+
+    /**
      * Create a new Distributor under a Tenant.
      */
     public function createDistributor(array $data, ?int $tenantId = null): FlightDistributor
@@ -56,17 +78,18 @@ class FlightB2BNetworkService
                 'notes'            => $data['notes'] ?? null,
             ]);
 
-            // Initialize B2B wallet
-            FlightB2BWallet::create([
+            // Initialize B2B wallet at zero; the opening balance goes through the ledger.
+            $wallet = FlightB2BWallet::create([
                 'tenant_id'    => $tenantId,
                 'owner_type'   => 'DISTRIBUTOR',
                 'owner_id'     => $distributor->id,
                 'currency'     => $data['currency'] ?? 'INR',
-                'balance'      => (float) ($data['initial_balance'] ?? 0.0),
+                'balance'      => 0.0,
                 'credit_limit' => 0.0, // prepaid: no credit
                 'credit_used'  => 0.0,
                 'is_active'    => true,
             ]);
+            $this->postOpeningBalance($wallet, (float) ($data['initial_balance'] ?? 0.0));
 
             return $distributor->fresh(['wallet']);
         });
@@ -118,17 +141,18 @@ class FlightB2BNetworkService
                 'notes'                 => $data['notes'] ?? null,
             ]);
 
-            // Initialize agent wallet
-            FlightB2BWallet::create([
+            // Initialize agent wallet at zero; the opening balance goes through the ledger.
+            $wallet = FlightB2BWallet::create([
                 'tenant_id'    => $tenantId,
                 'owner_type'   => 'AGENT',
                 'owner_id'     => $agent->id,
                 'currency'     => $data['currency'] ?? 'INR',
-                'balance'      => (float) ($data['initial_balance'] ?? 0.0),
+                'balance'      => 0.0,
                 'credit_limit' => 0.0, // prepaid: no credit
                 'credit_used'  => 0.0,
                 'is_active'    => true,
             ]);
+            $this->postOpeningBalance($wallet, (float) ($data['initial_balance'] ?? 0.0));
 
             return $agent->fresh(['wallet', 'distributor']);
         });
@@ -222,7 +246,7 @@ class FlightB2BNetworkService
         $tenant = Tenant::findOrFail($tenantId);
 
         $distributors = FlightDistributor::where('tenant_id', $tenantId)
-            ->with(['agents.wallet', 'wallet', 'inventoryBalances'])
+            ->with(['agents.wallet', 'agents.distributor', 'wallet', 'inventoryBalances'])
             ->get();
 
         $tree = [
@@ -248,7 +272,7 @@ class FlightB2BNetworkService
             // B2B partners directly under the agency (the usual setup).
             'agents'       => FlightAgent::where('tenant_id', $tenantId)
                 ->whereNull('flight_distributor_id')
-                ->with('wallet')
+                ->with(['wallet', 'distributor'])
                 ->get()
                 ->map(fn (FlightAgent $agt) => $this->agentNode($agt)),
         ];

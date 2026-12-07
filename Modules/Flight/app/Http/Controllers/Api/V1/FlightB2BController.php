@@ -122,6 +122,31 @@ class FlightB2BController extends Controller
         ];
     }
 
+    /**
+     * An error the agent should read (business rules: "not enough money in the
+     * wallet", "already paid", ...) is shown as is. Anything else — a database
+     * or programming error — is logged and replaced with a plain message, so
+     * SQL, table names and file paths never reach the browser (B2B-006).
+     */
+    protected function failure(\Throwable $e, string $fallback, int $status = 422): JsonResponse
+    {
+        $userFacing = ! ($e instanceof \PDOException)
+            && ($e instanceof DomainException
+                || $e instanceof RuntimeException
+                || $e instanceof \Modules\Flight\Exceptions\InsufficientBalanceException
+                || $e instanceof \Modules\Flight\Exceptions\CreditLimitExceededException
+                || $e instanceof \Modules\Flight\Exceptions\DuplicateTransactionException
+                || $e instanceof \Modules\Flight\Exceptions\WalletInactiveException);
+
+        if ($userFacing) {
+            return ApiResponse::errors(null, $e->getMessage(), $status);
+        }
+
+        report($e);
+
+        return ApiResponse::errors(null, $fallback, 500);
+    }
+
     /** Agency administrators: platform super admin and the tenant's admin roles. */
     protected function isTenantAdmin($user): bool
     {
@@ -141,6 +166,37 @@ class FlightB2BController extends Controller
      * Only bookings stamped with their own id qualify; website (B2C) and other
      * partners' bookings carry no matching id and are refused.
      */
+    /**
+     * The commission an agent earns when a booking is paid, worked out here
+     * from what the booking costs and the agent's own rate. The amount saved
+     * on the booking is only a display copy and is never paid as is, so notes
+     * written by the booker can't create wallet money. Only the agent who made
+     * the booking earns, and never above the rate recorded when it was made.
+     */
+    protected function earnedAgentCommission(FlightBooking $booking, FlightAgent $agent): float
+    {
+        $meta = (array) ($booking->meta ?? []);
+        if ((int) ($meta['agent_id'] ?? 0) !== (int) $agent->id) {
+            return 0.0;
+        }
+
+        $rate = max(0.0, (float) $agent->commission_rate);
+        if (isset($meta['agent_commission_rate']) && is_numeric($meta['agent_commission_rate'])) {
+            $rate = min($rate, max(0.0, (float) $meta['agent_commission_rate']));
+        }
+
+        // A share of the fare only: never of taxes or the convenience fee.
+        $commission = \Modules\Flight\Support\FlightBookingAmounts::commission($booking, $rate);
+
+        if ((float) ($meta['agent_commission'] ?? 0) !== $commission) {
+            $meta['agent_commission'] = $commission;
+            $booking->meta = $meta;
+            $booking->save();
+        }
+
+        return $commission;
+    }
+
     protected function actorOwnsBooking(array $actor, FlightBooking $booking): bool
     {
         $meta = $booking->meta ?? [];
@@ -300,16 +356,27 @@ class FlightB2BController extends Controller
             'ticketed'        => $allBookings->filter(fn ($b) => $b->isTicketed())->count(),
             'cancelled'       => $allBookings->where('booking_status', BookingStatus::CANCELLED)->count(),
             'payment_pending' => $allBookings->where('booking_status', BookingStatus::PAYMENT_PENDING)->count(),
-            'total_amount'    => round((float) $allBookings->sum('total_amount'), 2),
+            // Volume of bookings that still stand: a cancelled or failed booking's
+            // money went back to the wallet, so it isn't sales (B2B-009; the
+            // agency's own B2B summary already counted it this way).
+            'total_amount'    => round((float) $allBookings
+                ->reject(fn ($b) => in_array($b->booking_status, [BookingStatus::CANCELLED, BookingStatus::FAILED], true))
+                ->sum('total_amount'), 2),
             'currency'        => $allBookings->first()?->currency ?? 'INR',
         ];
 
         // 4. Financial & Commission Summary (Strict Role Filtering)
+        // Commission is credited to the agent's wallet the moment a booking is
+        // paid, so every paid, still-active booking counts as earned (also
+        // PNR_PENDING / BOOKED / COMPLETED, not just CONFIRMED or ticketed).
+        $earnsCommission = fn (FlightBooking $b): bool => $b->isTicketed() || in_array($b->booking_status, [
+            BookingStatus::PNR_PENDING, BookingStatus::BOOKED, BookingStatus::CONFIRMED, BookingStatus::COMPLETED,
+        ], true);
         $financialSummary = [];
         if ($role === 'AGENT') {
             $agentCommissionTotal = 0.0;
             foreach ($allBookings as $b) {
-                if ($b->booking_status === BookingStatus::CONFIRMED || $b->isTicketed()) {
+                if ($earnsCommission($b)) {
                     $agentCommissionTotal += (float) ($b->meta['agent_commission'] ?? 0);
                 }
             }
@@ -322,7 +389,7 @@ class FlightB2BController extends Controller
             $distCommissionTotal = 0.0;
             $subAgentCommissionTotal = 0.0;
             foreach ($allBookings as $b) {
-                if ($b->booking_status === BookingStatus::CONFIRMED || $b->isTicketed()) {
+                if ($earnsCommission($b)) {
                     $distCommissionTotal += (float) ($b->meta['distributor_commission'] ?? 0);
                     $subAgentCommissionTotal += (float) ($b->meta['agent_commission'] ?? 0);
                 }
@@ -339,7 +406,7 @@ class FlightB2BController extends Controller
             $distCommissionTotal = 0.0;
             $agentCommissionTotal = 0.0;
             foreach ($allBookings as $b) {
-                if ($b->booking_status === BookingStatus::CONFIRMED || $b->isTicketed()) {
+                if ($earnsCommission($b)) {
                     $distCommissionTotal += (float) ($b->meta['distributor_commission'] ?? 0);
                     $agentCommissionTotal += (float) ($b->meta['agent_commission'] ?? 0);
                 }
@@ -423,20 +490,62 @@ class FlightB2BController extends Controller
             }
         }
 
+        // Agency totals for the summary cards, worked out in the database over
+        // every matching booking (not just this page). Cancelled/failed bookings
+        // are left out: their money went back to the agent's wallet. Status and
+        // search filters apply to the table only.
+        $summary = null;
+        if ($role === 'TENANT') {
+            $active = (clone $query)->setEagerLoads([])->reorder()
+                ->whereNotIn('booking_status', ['CANCELLED', 'FAILED']);
+            $volume = (float) (clone $active)->sum('total_amount');
+            $commission = (float) (clone $active)->sum('meta->agent_commission');
+            $summary = [
+                'total'      => (clone $active)->count(),
+                'volume'     => round($volume, 2),
+                'commission' => round($commission, 2),
+            ];
+        }
+
         if ($status = $request->query('status')) {
             $query->where('booking_status', strtoupper($status));
         }
 
-        if ($search = $request->query('search')) {
-            $query->where(function ($q) use ($search) {
+        if ($search = trim((string) $request->query('search', ''))) {
+            // A full name ("Test Traveller") matches when every word is in a
+            // traveller's first or last name (B2B-010).
+            $words = array_slice(preg_split('/\s+/', $search) ?: [], 0, 4);
+            $query->where(function ($q) use ($search, $words) {
                 $q->where('booking_reference', 'like', "%{$search}%")
+                  ->orWhere('trip_reference', 'like', "%{$search}%")
                   ->orWhere('pnr', 'like', "%{$search}%")
                   ->orWhere('contact_name', 'like', "%{$search}%")
-                  ->orWhere('contact_email', 'like', "%{$search}%");
+                  ->orWhere('contact_email', 'like', "%{$search}%")
+                  ->orWhere('contact_phone', 'like', "%{$search}%")
+                  ->orWhereHas('passengers', function ($p) use ($words) {
+                      foreach ($words as $word) {
+                          $p->where(fn ($name) => $name
+                              ->where('first_name', 'like', "%{$word}%")
+                              ->orWhere('last_name', 'like', "%{$word}%"));
+                      }
+                  });
             });
         }
 
-        $perPage = $request->integer('per_page', 15);
+        // Booked between two dates (B2B-020).
+        $dates = $request->validate([
+            'from' => 'nullable|date_format:Y-m-d',
+            'to'   => 'nullable|date_format:Y-m-d|after_or_equal:from',
+        ]);
+        if (! empty($dates['from'])) {
+            $query->where('created_at', '>=', \Carbon\Carbon::parse($dates['from'])->startOfDay());
+        }
+        if (! empty($dates['to'])) {
+            $query->where('created_at', '<=', \Carbon\Carbon::parse($dates['to'])->endOfDay());
+        }
+
+        // 1–100 rows a page: -1 used to crash the query, 100000 to return everything (B2B-007).
+        $perPage = min(100, max(1, $request->integer('per_page', 15)));
         $paginator = $query->paginate($perPage);
 
         $sanitized = collect($paginator->items())->map(function ($b) use ($role) {
@@ -446,6 +555,8 @@ class FlightB2BController extends Controller
             $item = [
                 'id'                => $b->id,
                 'booking_reference' => $b->booking_reference,
+                'trip_reference'   => $b->trip_reference,
+                'trip_leg'          => $b->trip_leg,
                 'pnr'               => $b->pnr,
                 'booking_status'    => $b->booking_status->value,
                 'status_label'      => $b->booking_status->label(),
@@ -502,6 +613,7 @@ class FlightB2BController extends Controller
             'last_page'    => $paginator->lastPage(),
             'per_page'     => $paginator->perPage(),
             'total'        => $paginator->total(),
+            'summary'      => $summary,
         ]);
     }
 
@@ -601,7 +713,8 @@ class FlightB2BController extends Controller
 
         // Quote lookup for authoritative pricing and commission calculation
         $quoteId = $validated['quote_id'] ?? $validated['quote_reference'] ?? null;
-        $quote = FlightFareQuote::where('quote_id', $quoteId)->orWhere('id', is_numeric($quoteId) ? (int)$quoteId : 0)->first();
+        // QUOTE-… reference of this agency only; createBooking also checks the owner.
+        $quote = FlightFareQuote::where('quote_id', (string) $quoteId)->where('tenant_id', $tenant->id)->first();
         if ($quote) {
             $totalAmount = (float) $quote->customer_price;
             // Each partner earns only its own configured rate. A direct agent
@@ -636,6 +749,21 @@ class FlightB2BController extends Controller
         try {
             $booking = $this->bookingService->createBooking($validated, $tenant, $user);
 
+            // Commission is a share of what the booking really costs: its total
+            // after any discount, the same base trips use (B2B-015). A booking
+            // already paid (an idempotent replay) keeps the commission it was
+            // credited with.
+            if ($quote && $booking->payment_status !== PaymentStatus::PAID) {
+                $bookingMeta = (array) $booking->meta;
+                // Commission is a share of the fare only (taxes and fees excluded).
+                $bookingMeta['agent_commission'] = \Modules\Flight\Support\FlightBookingAmounts::commission($booking, (float) ($agent?->commission_rate ?? 0.0));
+                $bookingMeta['distributor_commission'] = \Modules\Flight\Support\FlightBookingAmounts::commission($booking, (float) ($distributor?->commission_rate ?? 0.0));
+                $booking->meta = $bookingMeta;
+                $booking->save();
+                $meta['agent_commission'] = $bookingMeta['agent_commission'];
+                $meta['distributor_commission'] = $bookingMeta['distributor_commission'];
+            }
+
             return ApiResponse::created([
                 'booking_reference' => $booking->booking_reference,
                 'id'                => $booking->id,
@@ -651,10 +779,92 @@ class FlightB2BController extends Controller
                 ],
                 'created_at'        => $booking->created_at?->toIso8601String(),
             ]);
-        } catch (DomainException $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 422);
         } catch (\Throwable $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 500);
+            return $this->failure($e, 'The booking could not be created. Please try again.');
+        }
+    }
+
+    /** Create the legs of a B2B round trip or multi-city itinerary together. */
+    public function b2bCreateTripBooking(Request $request): JsonResponse
+    {
+        $tenant = $this->resolveTenant($request);
+        if (! $tenant) return ApiResponse::errors(null, 'Tenant context required.', 400);
+        $actor = $this->resolveB2BActor($request, $tenant);
+        $role = $actor['role'];
+        if ($role === 'UNAUTHORIZED') return ApiResponse::errors(null, 'User is not authorized to access B2B workspace.', 403);
+        $agent = $actor['agent'];
+        $distributor = $actor['distributor'];
+        $user = $actor['user'];
+        if ($role === 'AGENT' && ! $agent->isOperational()) return ApiResponse::errors(null, 'This B2B agent account is suspended.', 422);
+        if ($role === 'DISTRIBUTOR' && ! $distributor->isActive()) return ApiResponse::errors(null, 'Distributor account is suspended.', 422);
+
+        $validated = $request->validate([
+            'legs' => 'required|array|min:2|max:5',
+            'legs.*.quote_id' => 'required|string|distinct',
+            'passengers' => 'required|array|min:1',
+            'passengers.*.first_name' => 'required|string|max:100',
+            'passengers.*.last_name' => 'required|string|max:100',
+            'passengers.*.title' => 'nullable|string|max:20',
+            'passengers.*.passenger_type' => 'nullable|string',
+            'passengers.*.date_of_birth' => 'nullable|date',
+            'passengers.*.gender' => 'nullable|string',
+            'passengers.*.nationality' => 'nullable|string|max:3',
+            'passengers.*.passport_number' => 'nullable|string|max:30',
+            'passengers.*.passport_expiry' => 'nullable|date',
+            'passengers.*.passport_country' => 'nullable|string|max:3',
+            'contact_name' => 'nullable|string|max:150',
+            'contact_email' => 'required|email|max:150',
+            'contact_phone' => 'nullable|string|max:50',
+            // Room is left for the ":<leg>" suffix each flight is stored with.
+            'idempotency_key' => 'nullable|string|max:90',
+        ]);
+
+        $meta = ['b2b_channel' => $role === 'AGENT' ? 'AGENT' : ($role === 'DISTRIBUTOR' ? 'DISTRIBUTOR' : 'TENANT_DIRECT')];
+        if ($role === 'AGENT') {
+            $meta += ['agent_id' => $agent->id, 'agent_name' => $agent->name,
+                'distributor_id' => $agent->flight_distributor_id, 'distributor_name' => $agent->distributor?->name,
+                'agent_commission_rate' => (float) $agent->commission_rate,
+                'distributor_commission_rate' => (float) ($agent->distributor?->commission_rate ?? 0)];
+        } elseif ($role === 'DISTRIBUTOR') {
+            $meta += ['distributor_id' => $distributor->id, 'distributor_name' => $distributor->name,
+                'distributor_commission_rate' => (float) $distributor->commission_rate];
+        }
+        $shared = collect($validated)->except('legs')->all();
+        $shared['meta'] = $meta;
+
+        try {
+            $trip = $this->bookingService->createTripBookings($validated['legs'], $shared, $tenant, $user);
+            foreach ($trip['bookings'] as $booking) {
+                $bookingMeta = (array) $booking->meta;
+                // Commission is a share of each flight's fare only (taxes and fees excluded).
+                $share = fn (float $rate) => \Modules\Flight\Support\FlightBookingAmounts::commission($booking, $rate);
+                if ($role === 'AGENT') $bookingMeta['agent_commission'] = $share((float) $agent->commission_rate);
+                if ($role === 'AGENT' && $agent->distributor) $bookingMeta['distributor_commission'] = $share((float) $agent->distributor->commission_rate);
+                if ($role === 'DISTRIBUTOR') $bookingMeta['distributor_commission'] = $share((float) $distributor->commission_rate);
+                $booking->meta = $bookingMeta;
+                $booking->save();
+            }
+            $lead = $trip['bookings']->first();
+            return ApiResponse::created([
+                'trip_reference' => $trip['trip_reference'],
+                'booking_reference' => $lead?->booking_reference,
+                'total_amount' => round((float) $trip['bookings']->sum(fn ($booking) => (float) $booking->total_amount), 2),
+                'currency' => $lead?->currency ?? 'INR',
+                'bookings' => $trip['bookings']->map(fn ($booking) => [
+                    'booking_reference' => $booking->booking_reference,
+                    'id' => $booking->id,
+                    'trip_leg' => $booking->trip_leg,
+                    'booking_status' => $booking->booking_status->value,
+                    'payment_status' => $booking->payment_status->value,
+                    'total_amount' => (float) $booking->total_amount,
+                    'currency' => $booking->currency,
+                ])->values(),
+            ], 'Trip booking created. Pay once from the B2B wallet to confirm all flights.');
+        } catch (DomainException $error) {
+            return ApiResponse::errors(null, $error->getMessage(), 422);
+        } catch (\Throwable $error) {
+            report($error);
+            return ApiResponse::errors(null, 'Unable to create the trip booking. Please try again.', 500);
         }
     }
 
@@ -730,29 +940,169 @@ class FlightB2BController extends Controller
 
             // Auto-credit commission if earned (only on newly created payment, not idempotent replay)
             $isNewPayment = (bool) ($payment->wasRecentlyCreated ?? false);
-            $agentComm = (float) ($booking->meta['agent_commission'] ?? 0);
             $ownerTypeStr = is_object($wallet->owner_type) ? $wallet->owner_type->value : (string) $wallet->owner_type;
-            if ($isNewPayment && $agentComm > 0 && $agent && strtoupper($ownerTypeStr) === 'AGENT') {
-                $this->walletService->commissionCredit(
-                    wallet: $wallet,
-                    amount: $agentComm,
-                    commissionReference: 'COMM-' . $booking->booking_reference,
-                    actor: $user?->email ?? 'B2B-System'
-                );
+            if ($isNewPayment && $agent && strtoupper($ownerTypeStr) === 'AGENT') {
+                $commissionBookings = $booking->trip_reference
+                    ? FlightBooking::where('tenant_id', $tenant->id)->where('trip_reference', $booking->trip_reference)->get()
+                    : collect([$booking]);
+                foreach ($commissionBookings as $commissionBooking) {
+                    $agentComm = $this->earnedAgentCommission($commissionBooking, $agent);
+                    if ($agentComm <= 0) continue;
+                    $this->walletService->commissionCredit(
+                        wallet: $wallet,
+                        amount: $agentComm,
+                        commissionReference: 'COMM-' . $commissionBooking->booking_reference,
+                        actor: $user?->email ?? 'B2B-System'
+                    );
+                }
             }
+
+            // The real status: a flight whose PNR the agency enters by hand is
+            // only "payment received" until then (same as a customer booking).
+            $paidBooking = $booking->fresh();
+            $awaitingPnr = $paidBooking?->booking_status === BookingStatus::PNR_PENDING;
 
             return ApiResponse::success([
                 'payment'           => $payment,
                 'booking_reference' => $booking->booking_reference,
-                'booking_status'    => 'CONFIRMED',
+                'booking_status'    => $paidBooking?->booking_status?->value ?? 'CONFIRMED',
+                'status_label'      => $paidBooking?->booking_status?->label(),
                 'payment_status'    => 'PAID',
                 'wallet_balance'    => (float) $wallet->fresh()->balance,
                 'available_credit'  => (float) $wallet->fresh()->available_credit,
-                'message'           => 'Wallet payment completed and booking confirmed.',
+                'message'           => $awaitingPnr
+                    ? 'Payment received from the wallet. The booking is waiting for the agency to confirm the PNR.'
+                    : 'Wallet payment completed and booking confirmed.',
             ]);
         } catch (\Throwable $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 422);
+            return $this->failure($e, 'The wallet payment could not be completed. Please try again.');
         }
+    }
+
+    /**
+     * The signed-in partner's own wallet statement: every top-up, booking
+     * payment, refund, commission and adjustment, with the balance after each,
+     * for a date range. `?export=csv` downloads the same rows (B2B-014).
+     * GET /api/v1/flight/b2b/wallet/statement?from=&to=&type=&search=&page=&per_page=
+     */
+    public function b2bWalletStatement(Request $request)
+    {
+        $tenant = $this->resolveTenant($request);
+        if (! $tenant) {
+            return ApiResponse::errors(null, 'Tenant context required.', 400);
+        }
+
+        $actor = $this->resolveB2BActor($request, $tenant);
+        $wallet = match ($actor['role']) {
+            'AGENT'       => $this->walletService->getOrCreateAgentWallet($actor['agent']),
+            'DISTRIBUTOR' => $this->walletService->getOrCreateDistributorWallet($actor['distributor']),
+            default       => null,
+        };
+        if (! $wallet) {
+            return ApiResponse::errors(null, 'Only B2B partners have a wallet statement here. Agency staff use the Wallets screen.', 403);
+        }
+
+        $filters = $request->validate([
+            'from'     => 'nullable|date_format:Y-m-d',
+            'to'       => 'nullable|date_format:Y-m-d|after_or_equal:from',
+            'type'     => 'nullable|string|in:' . implode(',', array_column(\Modules\Flight\Enums\WalletTransactionType::cases(), 'value')),
+            'search'   => 'nullable|string|max:100',
+            'per_page' => 'nullable|integer|min:1|max:100',
+            'export'   => 'nullable|in:csv',
+        ]);
+        $from = ! empty($filters['from']) ? \Carbon\Carbon::parse($filters['from'])->startOfDay() : null;
+        $to = ! empty($filters['to']) ? \Carbon\Carbon::parse($filters['to'])->endOfDay() : null;
+
+        $ofWallet = fn () => \Modules\Flight\Models\FlightWalletTransaction::query()
+            ->where('tenant_id', $tenant->id)
+            ->where(fn ($q) => $q->where('debit_wallet_id', $wallet->id)->orWhere('credit_wallet_id', $wallet->id));
+
+        $query = $ofWallet()
+            ->when($from, fn ($q) => $q->where('created_at', '>=', $from))
+            ->when($to, fn ($q) => $q->where('created_at', '<=', $to))
+            ->when($filters['type'] ?? null, fn ($q, $type) => $q->where('type', $type))
+            ->when(trim((string) ($filters['search'] ?? '')), fn ($q, $search) => $q->where(fn ($inner) => $inner
+                ->where('reference', 'like', "%{$search}%")
+                ->orWhere('description', 'like', "%{$search}%")));
+
+        // One row from the wallet's point of view: money in or out, and the
+        // balance before and after it.
+        $row = function ($txn) use ($wallet): array {
+            $isCredit = (int) $txn->credit_wallet_id === (int) $wallet->id;
+            $type = is_object($txn->type) ? $txn->type->value : (string) $txn->type;
+            $reference = (string) $txn->reference;
+
+            return [
+                'id'             => $txn->id,
+                'transaction_id' => $txn->transaction_id,
+                'date'           => $txn->created_at?->toIso8601String(),
+                'type'           => $type,
+                'label'          => match (true) {
+                    str_starts_with($reference, 'COMM-REV-') => 'Commission taken back',
+                    $type === 'RECHARGE'                     => 'Wallet top-up',
+                    $type === 'BOOKING_DEDUCTION'            => 'Booking payment',
+                    $type === 'REFUND'                       => 'Refund',
+                    $type === 'COMMISSION'                   => 'Commission earned',
+                    $type === 'ADJUSTMENT'                   => 'Adjustment by agency',
+                    $type === 'TRANSFER'                     => 'Transfer',
+                    default                                  => $isCredit ? 'Credit' : 'Debit',
+                },
+                'reference'      => $reference,
+                'description'    => $txn->description,
+                'direction'      => $isCredit ? 'CREDIT' : 'DEBIT',
+                'amount'         => round((float) $txn->amount, 2),
+                'balance_before' => round((float) ($isCredit ? $txn->credit_opening_balance : $txn->debit_opening_balance), 2),
+                'balance_after'  => round((float) ($isCredit ? $txn->credit_closing_balance : $txn->debit_closing_balance), 2),
+            ];
+        };
+
+        // Period totals over every matching row, not only this page.
+        $credits = round((float) (clone $query)->where('credit_wallet_id', $wallet->id)->sum('amount'), 2);
+        $debits = round((float) (clone $query)->where('debit_wallet_id', $wallet->id)->sum('amount'), 2);
+        $first = (clone $query)->orderBy('id')->first();
+        $last = (clone $query)->orderByDesc('id')->first();
+        $summary = [
+            'currency'        => $wallet->currency ?: 'INR',
+            'current_balance' => round((float) $wallet->balance, 2),
+            'opening_balance' => $first ? $row($first)['balance_before'] : null,
+            'closing_balance' => $last ? $row($last)['balance_after'] : null,
+            'total_credits'   => $credits,
+            'total_debits'    => $debits,
+            'count'           => (clone $query)->count(),
+        ];
+
+        if (($filters['export'] ?? null) === 'csv') {
+            $rows = (clone $query)->orderBy('id')->limit(5000)->get()->map($row);
+            $name = 'wallet-statement-' . ($filters['from'] ?? 'start') . '-to-' . ($filters['to'] ?? now()->toDateString()) . '.csv';
+
+            return response()->streamDownload(function () use ($rows) {
+                $out = fopen('php://output', 'w');
+                fwrite($out, "\xEF\xBB\xBF"); // Excel opens UTF-8 (₹) correctly
+                fputcsv($out, ['Date', 'Type', 'Reference', 'Description', 'Credit', 'Debit', 'Balance after', 'Transaction ID']);
+                foreach ($rows as $item) {
+                    // Cells starting with = + - @ would run as formulas in Excel.
+                    $safe = fn ($value) => preg_match('/^[=+\-@\t\r]/', (string) $value) ? "'" . $value : $value;
+                    fputcsv($out, [
+                        $item['date'], $item['label'], $safe($item['reference']), $safe($item['description']),
+                        $item['direction'] === 'CREDIT' ? $item['amount'] : '',
+                        $item['direction'] === 'DEBIT' ? $item['amount'] : '',
+                        $item['balance_after'], $item['transaction_id'],
+                    ]);
+                }
+                fclose($out);
+            }, $name, ['Content-Type' => 'text/csv; charset=UTF-8']);
+        }
+
+        $page = (clone $query)->orderByDesc('id')->paginate((int) ($filters['per_page'] ?? 20));
+
+        return ApiResponse::success([
+            'data'         => collect($page->items())->map($row)->values(),
+            'current_page' => $page->currentPage(),
+            'last_page'    => $page->lastPage(),
+            'per_page'     => $page->perPage(),
+            'total'        => $page->total(),
+            'summary'      => $summary,
+        ]);
     }
 
     /**
@@ -797,18 +1147,92 @@ class FlightB2BController extends Controller
      */
     public function b2bCancelBooking(Request $request, string $identifier): JsonResponse
     {
+        $found = $this->ownBookingForCancellation($request, $identifier);
+        if ($found instanceof JsonResponse) {
+            return $found;
+        }
+        [$booking, $actor] = $found;
+
+        $reason = $request->input('reason', 'Cancelled via B2B Workspace');
+
+        // The agent confirmed the refund they were shown. If it has changed
+        // since (a charge window passed), cancel nothing and show the new one.
+        if ($request->filled('expected_refund_amount')) {
+            try {
+                $quote = $this->cancellationQuoteFor($booking);
+            } catch (\Throwable $e) {
+                return $this->failure($e, 'The refund for this booking could not be worked out. Please try again.');
+            }
+            if (abs($quote['refundable_amount'] - (float) $request->input('expected_refund_amount')) > 0.01) {
+                return ApiResponse::errors(
+                    ['code' => 'CANCELLATION_QUOTE_CHANGED', 'quote' => $quote],
+                    'The refund amount has changed since you opened this. Please check the new amount.',
+                    409
+                );
+            }
+        }
+
+        try {
+            // Nothing was paid, so nothing is refunded: the booking is closed
+            // and its seat hold released (which puts the seats back once).
+            if ($this->servicingService->isUnpaid($booking)) {
+                app(FlightBookingService::class)->cancelUnpaidBooking($booking, $reason);
+
+                return ApiResponse::success([
+                    'success'             => true,
+                    'booking_reference'   => $booking->booking_reference,
+                    'status'              => 'CANCELLED',
+                    'cancellation_fee'    => 0,
+                    'refund_amount'       => 0,
+                    'refund_status'       => 'NONE',
+                    'commission_reversed' => 0,
+                ], 'Booking cancelled. No payment was received, so there is nothing to refund.');
+            }
+
+            $result = $this->servicingService->cancelBooking($booking, $reason, $actor['user']?->email ?? 'B2B User');
+            return ApiResponse::success($result);
+        } catch (\Throwable $e) {
+            return $this->failure($e, 'The booking could not be cancelled. Please try again.');
+        }
+    }
+
+    /**
+     * What cancelling would mean for the agent, before they confirm: the
+     * cancellation charge and why, the refund to their wallet, and the
+     * commission that is taken back.
+     * GET /api/v1/flight/b2b/bookings/{identifier}/cancellation-quote
+     */
+    public function b2bCancellationQuote(Request $request, string $identifier): JsonResponse
+    {
+        $found = $this->ownBookingForCancellation($request, $identifier);
+        if ($found instanceof JsonResponse) {
+            return $found;
+        }
+        [$booking] = $found;
+
+        try {
+            return ApiResponse::success($this->cancellationQuoteFor($booking));
+        } catch (\Throwable $e) {
+            return $this->failure($e, 'The refund for this booking could not be worked out. Please try again.');
+        }
+    }
+
+    /**
+     * The booking, if the signed-in B2B user may cancel it (their own agency's).
+     *
+     * @return array{0: FlightBooking, 1: array}|JsonResponse
+     */
+    private function ownBookingForCancellation(Request $request, string $identifier): array|JsonResponse
+    {
         $tenant = $this->resolveTenant($request);
         if (! $tenant) {
             return ApiResponse::errors(null, 'Tenant context required.', 400);
         }
 
         $actor = $this->resolveB2BActor($request, $tenant);
-        $role = $actor['role'];
-        if ($role === 'UNAUTHORIZED') {
+        if ($actor['role'] === 'UNAUTHORIZED') {
             return ApiResponse::errors(null, 'User is not authorized to access B2B workspace.', 403);
         }
-        $agent = $actor['agent'];
-        $distributor = $actor['distributor'];
 
         $booking = FlightBooking::where('tenant_id', $tenant->id)
             ->where(function ($q) use ($identifier) {
@@ -825,14 +1249,52 @@ class FlightB2BController extends Controller
             return ApiResponse::errors(null, 'You can only cancel bookings made by your own agency.', 403);
         }
 
-        $reason = $request->input('reason', 'Cancelled via B2B Workspace');
+        return [$booking, $actor];
+    }
 
-        try {
-            $result = $this->servicingService->cancelBooking($booking, $reason, $actor['user']?->email ?? 'B2B User');
-            return ApiResponse::success($result);
-        } catch (\Throwable $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 422);
+    /**
+     * The refund policy quote plus the B2B side: commission taken back and the
+     * net change to the agent's wallet. An unpaid booking costs nothing.
+     */
+    private function cancellationQuoteFor(FlightBooking $booking): array
+    {
+        if ($booking->booking_status === BookingStatus::CANCELLED) {
+            throw new DomainException("Booking {$booking->booking_reference} is already cancelled.");
         }
+
+        $currency = $booking->currency ?: 'INR';
+        if ($booking->payment_status !== PaymentStatus::PAID) {
+            return [
+                'booking_reference'   => $booking->booking_reference,
+                'paid'                => false,
+                'original_amount'     => (float) $booking->total_amount,
+                'cancellation_fee'    => 0.0,
+                'refundable_amount'   => 0.0,
+                'commission_take_back'=> 0.0,
+                'wallet_change'       => 0.0,
+                'currency'            => $currency,
+                'applied_rule'        => 'Not paid yet: cancelling costs nothing and there is nothing to refund.',
+                'breakdown'           => [],
+            ];
+        }
+
+        $quote = $this->servicingService->quoteCancellation($booking);
+
+        // Commission paid to the agent for this booking, less any already taken back.
+        $paidOut = (float) \Modules\Flight\Models\FlightWalletTransaction::where('tenant_id', $booking->tenant_id)
+            ->where('reference', 'COMM-' . $booking->booking_reference)
+            ->value('amount');
+        $takenBack = (float) \Modules\Flight\Models\FlightWalletTransaction::where('tenant_id', $booking->tenant_id)
+            ->where('reference', 'COMM-REV-' . $booking->booking_reference)
+            ->value('amount');
+        $commission = round(max(0.0, $paidOut - $takenBack), 2);
+
+        return array_merge($quote, [
+            'paid'                 => true,
+            'commission_take_back' => $commission,
+            // What the agent's wallet goes up (or down) by after cancelling.
+            'wallet_change'        => round((float) $quote['refundable_amount'] - $commission, 2),
+        ]);
     }
 
     // ── TENANT ADMIN: DISTRIBUTORS & HIERARCHY ─────────────────────────────────
@@ -864,7 +1326,7 @@ class FlightB2BController extends Controller
             });
         }
 
-        $perPage = $request->integer('per_page', 20);
+        $perPage = min(100, max(1, $request->integer('per_page', 20)));
 
         return ApiResponse::pagination($query->paginate($perPage));
     }
@@ -897,7 +1359,7 @@ class FlightB2BController extends Controller
             $distributor = $this->service->createDistributor($data);
             return ApiResponse::created($distributor);
         } catch (RuntimeException $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 422);
+            return $this->failure($e, 'The B2B partner could not be saved. Please try again.');
         }
     }
 
@@ -1048,7 +1510,7 @@ class FlightB2BController extends Controller
             $query->where('status', strtoupper($status));
         }
 
-        return ApiResponse::pagination($query->paginate($request->integer('per_page', 20)));
+        return ApiResponse::pagination($query->paginate(min(100, max(1, $request->integer('per_page', 20)))));
     }
 
     /**
@@ -1068,7 +1530,7 @@ class FlightB2BController extends Controller
             $agent = $this->service->createAgent($distributor, $data);
             return ApiResponse::created($agent);
         } catch (RuntimeException $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 422);
+            return $this->failure($e, 'The B2B partner could not be saved. Please try again.');
         }
     }
 
@@ -1164,6 +1626,21 @@ class FlightB2BController extends Controller
             return $denied;
         }
 
+        // The agency sees its whole record. The agent sees its own business
+        // details only — not the agency's internal notes about it, why it was
+        // suspended, or database bookkeeping (B2B-016).
+        if (! $this->isTenantAdmin($request->user())) {
+            return ApiResponse::success([
+                'agent' => $agent->only([
+                    'id', 'name', 'code', 'agency_name', 'iata_number', 'email', 'phone', 'status', 'commission_rate', 'created_at',
+                ]),
+                'distributor'      => $agent->distributor?->only(['id', 'name', 'code']),
+                'is_operational'   => $agent->isOperational(),
+                'wallet'           => $agent->wallet?->only(['id', 'account_number', 'currency', 'balance', 'is_active']),
+                'available_credit' => $agent->wallet?->available_credit ?? 0.0,
+            ]);
+        }
+
         return ApiResponse::success([
             'agent'          => $agent,
             'distributor'    => $agent->distributor,
@@ -1221,7 +1698,7 @@ class FlightB2BController extends Controller
             });
         }
 
-        return ApiResponse::pagination($query->paginate($request->integer('per_page', 20)));
+        return ApiResponse::pagination($query->paginate(min(100, max(1, $request->integer('per_page', 20)))));
     }
 
     /**
@@ -1254,7 +1731,7 @@ class FlightB2BController extends Controller
 
             return ApiResponse::created($agent);
         } catch (RuntimeException $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 422);
+            return $this->failure($e, 'The B2B partner could not be saved. Please try again.');
         }
     }
 
@@ -1340,7 +1817,7 @@ class FlightB2BController extends Controller
                 'CREDIT-LIMIT-'.$agent->code,
             );
         } catch (\Throwable $e) {
-            return ApiResponse::errors(null, $e->getMessage(), 422);
+            return $this->failure($e, 'The credit limit could not be changed. Please try again.');
         }
         $agent->update(['credit_limit' => (float) $data['credit_limit']]);
 
