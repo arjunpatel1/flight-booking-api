@@ -83,7 +83,9 @@ class FlightRouteController extends Controller
             'is_active' => ['nullable', 'boolean'],
         ] + $this->flightDetailsRules());
 
-        $validated['tenant_id'] = $validated['tenant_id'] ?? $tenantId;
+        // Always the signed-in admin's own agency (a Super Admin's chosen one);
+        // a tenant_id sent in the request can't place records in another agency.
+        $validated['tenant_id'] = $tenantId;
         $this->ensureNotDuplicate($validated, (int) $validated['tenant_id']);
         $route = FlightRoute::create($this->withSeatCounts($validated, null));
         $route->load(['originAirport', 'destinationAirport']);

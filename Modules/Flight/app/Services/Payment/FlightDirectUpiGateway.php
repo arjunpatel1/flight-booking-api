@@ -81,6 +81,53 @@ class FlightDirectUpiGateway
         ];
     }
 
+    /** Create a tenant-owned UPI order for an agent wallet top-up. */
+    public function createWalletTopUpOrder(int $tenantId, string $reference, float $amount, int $agentId): array
+    {
+        $config = $this->config($tenantId) ?? throw new DomainException('UPI payment is not set up for this agency.');
+        $credentials = $config->credentials;
+        $this->assertPublicHttpsUrl((string) $credentials['base_url']);
+        try {
+            $response = Http::connectTimeout(5)->timeout(15)->retry(2, 250, throw: false)
+                ->withOptions(['allow_redirects' => false])->withToken($credentials['api_key'])->acceptJson()
+                ->withHeaders(['Idempotency-Key' => 'wallet-'.$reference])
+                ->post(rtrim($credentials['base_url'], '/').'/payments', [
+                    'merchant_order_id' => 'B2B-WALLET-'.$reference,
+                    'amount' => number_format($amount, 2, '.', ''), 'currency' => 'INR',
+                    'merchant_upi_account_id' => $credentials['merchant_upi_account_id'],
+                    'expires_in_minutes' => 30,
+                    'metadata' => ['source' => 'crt-flight-b2b-wallet', 'agent_id' => (string) $agentId],
+                ]);
+        } catch (ConnectionException) {
+            throw new DomainException('The UPI payment service is unreachable. Please try again shortly.');
+        }
+        $remote = $response->json('payment');
+        if (! $response->successful() || ! is_array($remote) || blank($remote['id'] ?? null)) {
+            throw new DomainException('The UPI payment service could not create a payment. Please try again.');
+        }
+        return [
+            'gateway_order_id' => (string) $remote['id'],
+            'qr_data' => data_get($remote, 'payment_method.qr_data') ?: data_get($remote, 'payment_method.intent_url'),
+            'intent_url' => data_get($remote, 'payment_method.intent_url'),
+            'expires_at' => $remote['expires_at'] ?? null,
+        ];
+    }
+
+    public function fetchWalletTopUp(int $tenantId, string $gatewayOrderId): ?array
+    {
+        $config = $this->config($tenantId);
+        if (! $config) return null;
+        $credentials = $config->credentials;
+        $this->assertPublicHttpsUrl((string) $credentials['base_url']);
+        try {
+            $response = Http::connectTimeout(5)->timeout(10)->withOptions(['allow_redirects' => false])
+                ->withToken($credentials['api_key'])->acceptJson()
+                ->get(rtrim($credentials['base_url'], '/').'/payments/'.rawurlencode($gatewayOrderId));
+        } catch (ConnectionException) { return null; }
+        $remote = $response->json('payment');
+        return $response->successful() && is_array($remote) ? $remote : null;
+    }
+
     /** The gateway's own view of a payment, or null when it cannot be reached. */
     public function fetch(FlightPayment $payment): ?array
     {

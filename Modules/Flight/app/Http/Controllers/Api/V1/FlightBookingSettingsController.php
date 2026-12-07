@@ -43,6 +43,11 @@ class FlightBookingSettingsController extends Controller
 
     public function update(Request $request): JsonResponse
     {
+        if (filled($request->input('invoice.gstin'))) {
+            $request->merge(['invoice' => array_replace((array) $request->input('invoice'), [
+                'gstin' => strtoupper(preg_replace('/\s+/', '', (string) $request->input('invoice.gstin'))),
+            ])]);
+        }
         $data = $request->validate([
             'minimum_advance_booking_days' => ['required', 'integer', 'min:0', 'max:365'],
             // Optional so older admin screens that only send the booking window keep saving.
@@ -54,6 +59,23 @@ class FlightBookingSettingsController extends Controller
             'booking_alert_whatsapp_numbers' => ['sometimes', 'array', 'max:5'],
             'booking_alert_whatsapp_numbers.*' => ['string', 'regex:/^\+?[0-9 ()-]{10,20}$/'],
             'convenience_fee_per_passenger' => ['sometimes', 'numeric', 'min:0', 'max:100000'],
+            // Details printed on the agency's GST invoices.
+            'invoice' => ['sometimes', 'array'],
+            'invoice.legal_name' => ['nullable', 'string', 'max:150'],
+            'invoice.gstin' => ['nullable', 'string', 'regex:/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/'],
+            'invoice.address' => ['nullable', 'string', 'max:500'],
+            'invoice.state_code' => ['nullable', 'string', 'regex:/^[0-9]{2}$/'],
+            'invoice.invoice_prefix' => ['nullable', 'string', 'max:12', 'regex:/^[A-Za-z0-9\/-]+$/'],
+            'invoice.sac_code' => ['nullable', 'string', 'regex:/^[0-9]{6}$/'],
+            'invoice.service_gst_rate' => ['nullable', 'numeric', 'min:0', 'max:28'],
+            // What each payment gateway takes from the agency, for Profit & Loss.
+            'gateway_charges' => ['sometimes', 'array'],
+            'gateway_charges.*.percent' => ['nullable', 'numeric', 'min:0', 'max:20'],
+            'gateway_charges.*.fixed' => ['nullable', 'numeric', 'min:0', 'max:1000'],
+            'gateway_charges.*.gst_on_fee' => ['nullable', 'boolean'],
+        ], [
+            'invoice.gstin.regex' => 'Enter a valid 15-character GSTIN (e.g. 36ABCDE1234F1Z5).',
+            'invoice.state_code.regex' => 'Enter the 2-digit GST state code (e.g. 36 for Telangana).',
         ]);
 
         $tenant = $this->tenantFor($request);
@@ -83,6 +105,27 @@ class FlightBookingSettingsController extends Controller
         if ($feeChanged) {
             $flightSettings['convenience_fee_per_passenger'] = $newFee;
         }
+        if (array_key_exists('invoice', $data)) {
+            $invoice = collect((array) $data['invoice'])->map(fn ($value) => is_string($value) ? trim($value) : $value)->all();
+            if (filled($invoice['gstin'] ?? null)) {
+                $invoice['gstin'] = strtoupper($invoice['gstin']);
+                // The GSTIN starts with its state's code.
+                $invoice['state_code'] = substr($invoice['gstin'], 0, 2);
+            }
+            $flightSettings['invoice'] = array_replace((array) ($flightSettings['invoice'] ?? []), $invoice);
+        }
+        if (array_key_exists('gateway_charges', $data)) {
+            $charges = [];
+            foreach (['razorpay', 'direct_upi'] as $gateway) {
+                $row = (array) ($data['gateway_charges'][$gateway] ?? []);
+                $charges[$gateway] = [
+                    'percent' => round((float) ($row['percent'] ?? 0), 3),
+                    'fixed' => round((float) ($row['fixed'] ?? 0), 2),
+                    'gst_on_fee' => (bool) ($row['gst_on_fee'] ?? true),
+                ];
+            }
+            $flightSettings['gateway_charges'] = $charges;
+        }
         $settings['flight_booking'] = $flightSettings;
         DB::transaction(function () use ($tenant, $settings, $feeChanged, $newFee) {
             $tenant->forceFill(['settings' => $settings])->save();
@@ -102,6 +145,8 @@ class FlightBookingSettingsController extends Controller
             'booking_alert_emails' => array_values((array) data_get($tenant->settings, 'flight_booking.booking_alert_emails', [])),
             'booking_alert_whatsapp_numbers' => array_values((array) data_get($tenant->settings, 'flight_booking.booking_alert_whatsapp_numbers', [])),
             'convenience_fee_per_passenger' => (float) data_get($tenant->settings, 'flight_booking.convenience_fee_per_passenger', 0),
+            'invoice' => app(\Modules\Flight\Services\Invoice\FlightInvoiceService::class)->sellerDetails($tenant),
+            'gateway_charges' => \Modules\Flight\Services\Report\FlightProfitService::gatewayCharges($tenant),
         ];
     }
 

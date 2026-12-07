@@ -23,6 +23,8 @@ return [
     // Phase 12: Price Check, Inventory Hold & Locking Configuration
     'hold_ttl'  => env('FLIGHT_HOLD_TTL', 600),   // 10 minutes temporary seat hold
     'lock_ttl'  => env('FLIGHT_LOCK_TTL', 10),    // 10 seconds Redis distributed lock timeout
+    // Seats one signed-out visitor (by IP) may hold on one flight at a time.
+    'guest_held_seats_per_flight' => env('FLIGHT_GUEST_HELD_SEATS_PER_FLIGHT', 9),
     'quote_ttl' => env('FLIGHT_QUOTE_TTL', 900),  // 15 minutes immutable quote validity
 
     // The agency whose logo, loader logo and favicon are shown to visitors

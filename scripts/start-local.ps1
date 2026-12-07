@@ -1,6 +1,6 @@
 <#
   Starts the local dev stack on Windows: MySQL + Redis (if not running),
-  php-cgi FastCGI workers, nginx, the queue worker and Reverb.
+  php-cgi FastCGI workers, nginx, the queue worker, Reverb and the scheduler.
   Ctrl+C stops everything this script started (MySQL/Redis keep running).
   Logs: storage\logs\{queue,reverb}.log, storage\nginx\logs\error.log
 
@@ -79,6 +79,11 @@ $procs += Start-Process -FilePath $php -ArgumentList 'artisan', 'queue:listen', 
     -NoNewWindow -PassThru -RedirectStandardOutput "$logs\queue.log" -RedirectStandardError "$logs\queue.err.log"
 $procs += Start-Process -FilePath $php -ArgumentList 'artisan', 'reverb:start', '--host=0.0.0.0', "--port=$reverbPort" `
     -NoNewWindow -PassThru -RedirectStandardOutput "$logs\reverb.log" -RedirectStandardError "$logs\reverb.err.log"
+# The local "cron": runs Laravel's scheduler every minute (expire seat holds,
+# auto-refund paid bookings whose PNR did not arrive in time, ...). On a server
+# use a real cron entry instead:  * * * * * php artisan schedule:run
+$procs += Start-Process -FilePath $php -ArgumentList 'artisan', 'schedule:work' `
+    -NoNewWindow -PassThru -RedirectStandardOutput "$logs\schedule.log" -RedirectStandardError "$logs\schedule.err.log"
 
 try {
     Start-Sleep 2
@@ -88,7 +93,8 @@ try {
     API      $appUrl   (nginx + php-cgi)
     Reverb   ws://127.0.0.1:$reverbPort
     Queue    $queues
-  Logs: $logs\queue.log, reverb.log, laravel.log, storage\nginx\logs\error.log
+    Schedule php artisan schedule:work (every minute)
+  Logs: $logs\queue.log, reverb.log, schedule.log, laravel.log, storage\nginx\logs\error.log
 
   Press Ctrl+C to stop.
 "@ -ForegroundColor Green

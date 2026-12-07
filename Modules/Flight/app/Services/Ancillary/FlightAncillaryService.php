@@ -7,6 +7,7 @@ use DomainException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Modules\Flight\Enums\AncillaryCategory;
+use Modules\Flight\Enums\PaymentStatus;
 use Modules\Flight\Enums\SeatLockStatus;
 use Modules\Flight\Models\FlightAncillary;
 use Modules\Flight\Models\FlightBooking;
@@ -307,6 +308,8 @@ class FlightAncillaryService
             if ($booking->booking_status->isTerminal()) {
                 throw new DomainException("Cannot add ancillaries to a booking in status: {$booking->booking_status->value}.");
             }
+            // What was paid is final: an add-on chosen afterwards would never be charged.
+            $this->assertNotPaid($booking);
 
             $passenger = $booking->passengers->firstWhere('id', $passengerId);
             if (! $passenger) {
@@ -317,9 +320,18 @@ class FlightAncillaryService
             $category = AncillaryCategory::tryFrom($categoryStr) ?? AncillaryCategory::BAGGAGE;
             $code = $data['code'] ?? 'ANCILLARY';
             $name = $data['name'] ?? $code;
-            $price = (float) ($data['price'] ?? 0.00);
             $qty = max(1, (int) ($data['quantity'] ?? 1));
             $seatNumber = ! empty($data['seat_number']) ? strtoupper(trim($data['seat_number'])) : null;
+
+            // Priced here, never from the request: the seat map for a seat, the
+            // agency's catalogue for everything else.
+            $price = $category === AncillaryCategory::SEAT
+                ? $this->seatPrice($booking, $seatNumber, $tenant)
+                : (app(FlightAncillaryCatalog::class)->priceFor($booking->tenant_id ? (int) $booking->tenant_id : null, (string) $code)
+                    ?? $this->serverCatalogPrice($booking, (string) $code, $tenant));
+            if ($price === null) {
+                throw new DomainException("The add-on [{$code}] is not offered for this flight.");
+            }
 
             // Handle Seat Selection
             if ($category === AncillaryCategory::SEAT) {
@@ -423,6 +435,7 @@ class FlightAncillaryService
             if (! $ancillary) {
                 throw new DomainException("Ancillary #{$bookingAncillaryId} not found on booking {$booking->booking_reference}.");
             }
+            $this->assertNotPaid($booking);
 
             // If it was a seat, release the lock
             if ($ancillary->category === AncillaryCategory::SEAT && ! empty($ancillary->seat_number)) {
@@ -440,5 +453,60 @@ class FlightAncillaryService
 
             return $booking->fresh(['passengers.ancillaries', 'ancillaries']);
         });
+    }
+
+    /** Add-ons are chosen before paying; after that only the agency changes them. */
+    private function assertNotPaid(FlightBooking $booking): void
+    {
+        if (in_array($booking->payment_status, [PaymentStatus::PAID, PaymentStatus::REFUNDED], true)) {
+            throw new DomainException('This booking is already paid, so its add-ons can no longer be changed online. Please contact the agency.');
+        }
+    }
+
+    /** An add-on's price from this flight's own list (supplier, add-on records or built-in). */
+    private function serverCatalogPrice(FlightBooking $booking, string $code, ?Tenant $tenant): ?float
+    {
+        if (! $booking->flight_inventory_id) {
+            return null;
+        }
+
+        $code = strtoupper(trim($code));
+        try {
+            $catalog = $this->getAvailableAncillaries((int) $booking->flight_inventory_id, $tenant);
+        } catch (\Throwable) {
+            return null;
+        }
+        foreach ($catalog as $group) {
+            if (! is_iterable($group)) {
+                continue;
+            }
+            foreach ($group as $item) {
+                $item = is_array($item) ? $item : (method_exists($item, 'toArray') ? $item->toArray() : (array) $item);
+                if (strtoupper((string) ($item['code'] ?? '')) === $code) {
+                    return max(0.0, round((float) ($item['price'] ?? 0), 2));
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /** A seat's fee from the flight's own seat map; null when there is no such seat. */
+    private function seatPrice(FlightBooking $booking, ?string $seatNumber, ?Tenant $tenant): ?float
+    {
+        if (! $seatNumber || ! $booking->flight_inventory_id) {
+            return null;
+        }
+
+        $map = $this->getSeatMap((int) $booking->flight_inventory_id, $tenant, $booking->flightInventory?->cabin_class ?? 'ECONOMY');
+        foreach ((array) ($map['rows'] ?? []) as $row) {
+            foreach ((array) ($row['seats'] ?? []) as $seat) {
+                if (strtoupper((string) ($seat['seat_number'] ?? '')) === $seatNumber) {
+                    return max(0.0, round((float) ($seat['price'] ?? 0), 2));
+                }
+            }
+        }
+
+        return null;
     }
 }

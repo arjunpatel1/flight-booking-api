@@ -821,15 +821,66 @@ class FlightWalletLedgerService
             }
         }
 
+        $walletMismatches = $this->walletBalanceMismatches($tenantId);
+
         return [
-            'is_consistent'        => $isConsistent && ($unbalancedTxns === 0),
+            'is_consistent'        => $isConsistent && ($unbalancedTxns === 0) && $walletMismatches === [],
             'total_debits'         => $totalDebits,
             'total_credits'        => $totalCredits,
             'imbalance'            => $imbalance,
             'total_transactions'   => $totalTransactions,
             'total_ledger_entries' => $totalEntries,
             'unbalanced_txns'      => $unbalancedTxns,
+            // Wallets whose balance is not explained by their history.
+            'wallet_mismatches'    => $walletMismatches,
         ];
+    }
+
+    /**
+     * Wallets whose stored balance differs from what their transactions add up
+     * to (money in minus money out). A difference means money reached or left
+     * the balance without a ledger entry — e.g. a partner's starting balance
+     * written straight onto the wallet before opening balances were recorded
+     * (B2B-008). Read-only.
+     *
+     * @return list<array{wallet_id: int, tenant_id: int, owner_type: string, owner_id: int, balance: float, ledger_total: float, unexplained: float}>
+     */
+    public function walletBalanceMismatches(?int $tenantId = null): array
+    {
+        $credits = DB::table('flight_wallet_transactions')
+            ->selectRaw('credit_wallet_id as wallet_id, SUM(amount) as total')
+            ->whereNotNull('credit_wallet_id')
+            ->groupBy('credit_wallet_id')
+            ->pluck('total', 'wallet_id');
+        $debits = DB::table('flight_wallet_transactions')
+            ->selectRaw('debit_wallet_id as wallet_id, SUM(amount) as total')
+            ->whereNotNull('debit_wallet_id')
+            ->groupBy('debit_wallet_id')
+            ->pluck('total', 'wallet_id');
+
+        $mismatches = [];
+        $wallets = DB::table('flight_b2b_wallets')
+            ->when($tenantId !== null, fn ($query) => $query->where('tenant_id', $tenantId))
+            ->orderBy('id')
+            ->get(['id', 'tenant_id', 'owner_type', 'owner_id', 'balance']);
+
+        foreach ($wallets as $wallet) {
+            $ledgerTotal = round((float) ($credits[$wallet->id] ?? 0) - (float) ($debits[$wallet->id] ?? 0), 2);
+            $unexplained = round((float) $wallet->balance - $ledgerTotal, 2);
+            if (abs($unexplained) >= 0.01) {
+                $mismatches[] = [
+                    'wallet_id'    => (int) $wallet->id,
+                    'tenant_id'    => (int) $wallet->tenant_id,
+                    'owner_type'   => (string) $wallet->owner_type,
+                    'owner_id'     => (int) $wallet->owner_id,
+                    'balance'      => round((float) $wallet->balance, 2),
+                    'ledger_total' => $ledgerTotal,
+                    'unexplained'  => $unexplained,
+                ];
+            }
+        }
+
+        return $mismatches;
     }
 
     /**

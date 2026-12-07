@@ -382,6 +382,101 @@ class FlightCustomerAuthController extends Controller
         return $quote;
     }
 
+    /**
+     * Forgot password: the customer proves their mobile with the code from
+     * /otp/request and chooses a new password. The account that gets it is
+     * the one the OTP proves (FlightCustomerOtpService::verify), so a number
+     * someone else only typed in at sign-up can't be used to take an account.
+     * Every other signed-in device is signed out.
+     * POST /api/v1/flight/customer-auth/password/reset
+     */
+    public function resetPassword(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'challenge_id' => ['required', 'uuid'],
+            'otp' => ['required', 'digits:6'],
+            'device_id' => ['required', 'uuid'],
+            'password' => ['required', 'string', 'confirmed', Password::min(8)->mixedCase()->numbers()],
+        ]);
+
+        $customer = $this->otpService->verify($request, $data['challenge_id'], $data['otp'], $data['device_id']);
+        $customer->forceFill(['password' => Hash::make($data['password'])])->save();
+        $customer->tokens()->delete();
+
+        return ApiResponse::success($this->createSession($customer, true), message: 'Your password has been changed.');
+    }
+
+    /** GET /api/v1/flight/customer-auth/profile */
+    public function profile(Request $request): JsonResponse
+    {
+        return ApiResponse::success($this->profilePayload($this->signedInCustomer($request)));
+    }
+
+    /**
+     * Name and email. The mobile number is changed only by signing in with an
+     * OTP to the new number, so it is not editable here.
+     * PUT /api/v1/flight/customer-auth/profile
+     */
+    public function updateProfile(Request $request): JsonResponse
+    {
+        $customer = $this->signedInCustomer($request);
+        $request->merge(['email' => filled($request->input('email')) ? Str::lower(trim((string) $request->input('email'))) : null]);
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:40', "regex:/^[A-Za-z][A-Za-z .'-]*$/"],
+            'email' => ['nullable', 'email:rfc', 'max:160', Rule::unique('flight_customers', 'email')->ignore($customer->id)],
+        ], [
+            'name.regex' => 'Use letters only in your full name (as on the passport/ID).',
+        ]);
+
+        $customer->forceFill(['name' => trim($data['name']), 'email' => $data['email']])->save();
+
+        return ApiResponse::success($this->profilePayload($customer->refresh()), message: 'Your profile has been updated.');
+    }
+
+    /**
+     * Change password while signed in. Other devices are signed out; this one
+     * stays signed in.
+     * PUT /api/v1/flight/customer-auth/password
+     */
+    public function changePassword(Request $request): JsonResponse
+    {
+        $customer = $this->signedInCustomer($request);
+        $data = $request->validate([
+            'current_password' => ['required', 'string', 'max:255'],
+            'password' => ['required', 'string', 'confirmed', 'different:current_password', Password::min(8)->mixedCase()->numbers()],
+        ]);
+
+        if (! Hash::check($data['current_password'], (string) $customer->password)) {
+            return ApiResponse::errors(['current_password' => ['Your current password is incorrect.']], 'Your current password is incorrect.', Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $customer->forceFill(['password' => Hash::make($data['password'])])->save();
+        $current = $request->user('sanctum')?->currentAccessToken();
+        $customer->tokens()->when($current?->id, fn ($tokens) => $tokens->whereKeyNot($current->id))->delete();
+
+        return ApiResponse::success(null, message: 'Your password has been changed.');
+    }
+
+    private function signedInCustomer(Request $request): FlightCustomer
+    {
+        $customer = $request->user('sanctum');
+        abort_unless($customer instanceof FlightCustomer, Response::HTTP_UNAUTHORIZED, 'Please sign in again.');
+        abort_unless($customer->is_active, Response::HTTP_FORBIDDEN, 'This flight customer account is disabled.');
+
+        return $customer;
+    }
+
+    private function profilePayload(FlightCustomer $customer): array
+    {
+        return $this->customerPayload($customer) + [
+            'phone_verified'        => $customer->phone_verified_at !== null,
+            'frequent_flyer_number' => $customer->frequent_flyer_number,
+            'membership_tier'       => $customer->membership_tier,
+            'member_since'          => $customer->created_at?->toDateString(),
+            'bookings_count'        => $this->otpService->ownedBy(FlightBooking::query(), $customer)->count(),
+        ];
+    }
+
     private function createSession(FlightCustomer $customer, bool $remember): array
     {
         $expiresAt = now()->addDays($remember ? 30 : 1);

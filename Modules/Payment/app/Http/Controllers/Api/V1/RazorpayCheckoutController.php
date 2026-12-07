@@ -14,6 +14,7 @@ use Modules\Order\Delivery\DeliveryPaymentPolicy;
 use Modules\Order\Delivery\DeliveryWallet;
 use Modules\Order\Enums\OrderStatus;
 use Modules\Order\Http\Controllers\Api\V1\DeliveryWalletFundingController;
+use Modules\Flight\Http\Controllers\Api\V1\FlightWalletTopUpController;
 use Modules\Order\Models\Order;
 use Modules\Payment\Models\TenantPaymentGatewayConfig;
 use Modules\Payment\Models\TenantPaymentSession;
@@ -45,6 +46,9 @@ class RazorpayCheckoutController extends Controller
         if (($payload['event'] ?? null) === 'payment.captured' && is_array($entity)
             && data_get($entity, 'notes.purpose') === 'delivery_wallet_top_up') {
             app(DeliveryWalletFundingController::class)->processGatewayWebhook($entity, app(DeliveryWallet::class));
+        } elseif (($payload['event'] ?? null) === 'payment.captured' && is_array($entity)
+            && data_get($entity, 'notes.purpose') === 'flight_b2b_wallet_top_up') {
+            app(FlightWalletTopUpController::class)->processGatewayWebhook($entity);
         } else {
             $service->processPartnerWebhook($payload);
         }

@@ -141,8 +141,10 @@ class FlightRefundPolicyService
         $pricing = (array) ($booking->pricing_breakdown ?? []);
         $passengers = max(1, (int) $booking->pax_count_adult + (int) $booking->pax_count_child + (int) $booking->pax_count_infant);
 
-        $convenienceFee = min($total, (float) ($pricing['convenience_fee'] ?? 0));
-        $taxes = (float) ($pricing['taxes'] ?? 0) + (float) ($pricing['gst'] ?? 0);
+        // The breakdown's taxes and fee are for one traveller; the total is
+        // for everyone, so add them up across the booking's passengers.
+        [$taxes, $convenienceFee] = $this->bookingTaxesAndFee($booking, $pricing, $passengers);
+        $convenienceFee = min($total, $convenienceFee);
         // What the customer actually paid towards the fare itself.
         $baseFare = max(0, $total - $convenienceFee - $taxes);
         $taxes = min($taxes, $total - $convenienceFee);
@@ -222,6 +224,38 @@ class FlightRefundPolicyService
             'breakdown' => $lines,
             'refund_processing_days' => $policy['refund_processing_days'],
             'policy_text' => trim($rule . ' ' . $policy['policy_notes']),
+        ];
+    }
+
+    /**
+     * Taxes and convenience fee for the whole booking. A quote priced per
+     * passenger type lists each type's per-traveller taxes and fee with its
+     * count; an older quote priced by seat count has one traveller's amounts,
+     * paid once per seat.
+     *
+     * @return array{0: float, 1: float} [taxes, convenience fee]
+     */
+    private function bookingTaxesAndFee(FlightBooking $booking, array $pricing, int $passengers): array
+    {
+        $byType = array_filter((array) ($pricing['passenger_prices'] ?? []), 'is_array');
+        if ($byType !== []) {
+            $taxes = 0.0;
+            $fee = 0.0;
+            foreach ($byType as $type) {
+                $count = max(0, (int) ($type['count'] ?? 0));
+                $taxes += $count * (float) ($type['taxes'] ?? 0);
+                $fee += $count * (float) ($type['convenience_fee'] ?? 0);
+            }
+
+            return [round($taxes, 2), round($fee, 2)];
+        }
+
+        $seats = (int) data_get($booking->itinerary, 'quantity', 0);
+        $seats = $seats > 0 ? $seats : $passengers;
+
+        return [
+            round($seats * ((float) ($pricing['taxes'] ?? 0) + (float) ($pricing['gst'] ?? 0)), 2),
+            round($seats * (float) ($pricing['convenience_fee'] ?? 0), 2),
         ];
     }
 

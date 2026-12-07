@@ -487,8 +487,10 @@ class FlightSearchEngine
             'duration'             => $this->formatDuration($durationMinutes),
             'stops'                => $stops,
             'aircraft'             => [
-                'model' => $inv->aircraft?->model ?? 'Commercial Aircraft',
-                'code'  => $inv->aircraft?->iata_code ?? 'JET',
+                // No aircraft assigned: send nothing rather than a made-up
+                // "Commercial Aircraft"; screens then show just the flight number.
+                'model' => $inv->aircraft?->model,
+                'code'  => $inv->aircraft?->iata_code,
             ],
             'source'               => 'internal',
             'min_price'            => 0.0,
@@ -554,6 +556,10 @@ class FlightSearchEngine
                 'discount'             => (float) $fare->discount,
                 'final_customer_price' => (float) $fare->final_customer_price,
             ],
+            // One traveller of each type at this fare (the child and infant
+            // fares the agency entered on the route), priced like the quote, so
+            // a result can show what the whole party will pay.
+            'passenger_unit_prices' => $this->passengerUnitPrices($fare),
             'source'          => 'internal',
             'offer_ref'       => $inv->inventory_id,
             'is_cheapest'     => false,
@@ -562,6 +568,40 @@ class FlightSearchEngine
             'is_recommended'  => false,
             'composite_score' => 0.0,
         ];
+    }
+
+    /**
+     * Final price for one adult, child and infant at a saved fare. Same rule
+     * as the quote (FlightHoldService::revalidatePrice): each type's base fare,
+     * the adult fare's tax rate, and the same markups and fees.
+     *
+     * @return array{adult: float, child: float, infant: float}
+     */
+    private function passengerUnitPrices(\Modules\Flight\Models\FlightFare $fare): array
+    {
+        $adultBase = \Modules\Flight\Services\Hold\FlightHoldService::paxBaseFare($fare, 'adult');
+        $input = [
+            'taxes'                    => (float) ($fare->taxes ?? 0),
+            'supplier_fees'            => (float) ($fare->supplier_fees ?? 0),
+            'pricing_rules_adjustment' => (float) ($fare->pricing_rules_adjustment ?? 0),
+            'platform_markup'          => (float) ($fare->platform_markup ?? 0),
+            'tenant_markup'            => (float) ($fare->tenant_markup ?? 0),
+            'client_markup'            => (float) ($fare->client_markup ?? 0),
+            'convenience_fee'          => (float) ($fare->convenience_fee ?? 0),
+            'gst'                      => (float) ($fare->gst ?? 0),
+            'discount'                 => (float) ($fare->discount ?? 0),
+        ];
+
+        $prices = [];
+        foreach (['adult', 'child', 'infant'] as $type) {
+            $base = \Modules\Flight\Services\Hold\FlightHoldService::paxBaseFare($fare, $type);
+            $prices[$type] = (float) $this->pricingEngine->calculate(array_merge($input, [
+                'supplier_fare' => $base,
+                'taxes'         => $adultBase > 0 ? round($input['taxes'] * $base / $adultBase, 2) : 0.0,
+            ]))['final_customer_price'];
+        }
+
+        return $prices;
     }
 
     /**

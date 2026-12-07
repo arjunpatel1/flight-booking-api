@@ -25,15 +25,89 @@ class FlightPaymentGatewayAdapter
         return $this->mockDriver;
     }
 
+    /** The platform's own Razorpay keys are present (used only for Partner client accounts). */
     public function isRazorpayConfigured(): bool
     {
         return ! empty($this->razorpayConfig['key_id']) && ! empty($this->razorpayConfig['key_secret']);
     }
 
-    /** Live refunds move real money; they stay off until RAZORPAY_ALLOW_REFUND=true. */
-    public function isGatewayRefundEnabled(): bool
+    /**
+     * The Razorpay account an agency's payments go to, or null when the agency
+     * has none ready. Money always settles to the agency, never the platform:
+     * either the agency's own Razorpay account (its own Key ID, Key Secret and
+     * webhook secret), or its Razorpay Partner client account (acc_...), which
+     * the platform's Partner keys act on through the X-Razorpay-Account header.
+     *
+     * @return array{mode: string, key_id: string, key_secret: string, webhook_secret: string, account_id: ?string}|null
+     */
+    public function razorpayAccount(?int $tenantId): ?array
     {
-        return $this->isRazorpayConfigured() && ($this->razorpayConfig['allow_refund'] ?? false) === true;
+        if (! $tenantId) {
+            return null;
+        }
+        $config = \Modules\Payment\Models\TenantPaymentGatewayConfig::query()->withoutGlobalScopes()
+            ->where('tenant_id', $tenantId)->where('provider', 'razorpay')->where('enabled', true)->first();
+        if (! $config) {
+            return null;
+        }
+        $credentials = (array) ($config->credentials ?? []);
+
+        $ownKey = (string) ($credentials['key_id'] ?? '');
+        $ownSecret = (string) ($credentials['key_secret'] ?? '');
+        if (preg_match('/^rzp_(test|live)_[A-Za-z0-9]+$/', $ownKey) && $ownSecret !== '') {
+            return [
+                'mode' => 'own', 'key_id' => $ownKey, 'key_secret' => $ownSecret,
+                'webhook_secret' => (string) ($credentials['webhook_secret'] ?? ''), 'account_id' => null,
+            ];
+        }
+
+        $linked = (string) ($credentials['linked_account_id'] ?? '');
+        if (preg_match('/^acc_[A-Za-z0-9]{14,}$/', $linked) && $this->isRazorpayConfigured()) {
+            return [
+                'mode' => 'partner', 'key_id' => (string) $this->razorpayConfig['key_id'],
+                'key_secret' => (string) $this->razorpayConfig['key_secret'],
+                'webhook_secret' => (string) ($this->razorpayConfig['webhook_secret'] ?? ''), 'account_id' => $linked,
+            ];
+        }
+
+        return null;
+    }
+
+    /** The agency has a Razorpay account its customers can pay into. */
+    public function isRazorpayReadyFor(?int $tenantId): bool
+    {
+        return $this->razorpayAccount($tenantId) !== null;
+    }
+
+    /** A Razorpay API request made as the paying agency's account. */
+    public function razorpayClient(?int $tenantId, int $timeout = 15): \Illuminate\Http\Client\PendingRequest
+    {
+        $account = $this->razorpayAccount($tenantId);
+        if (! $account) {
+            throw new DomainException('This agency has not connected a Razorpay account. Please contact the agency.');
+        }
+
+        $request = Http::baseUrl(rtrim($this->razorpayConfig['base_url'] ?? 'https://api.razorpay.com/v1', '/'))
+            ->withOptions(['verify' => $this->razorpayConfig['ca_bundle'] ?? true])
+            ->connectTimeout(5)
+            ->timeout($timeout)
+            ->withBasicAuth($account['key_id'], $account['key_secret'])
+            ->acceptJson();
+
+        return $account['account_id'] ? $request->withHeaders(['X-Razorpay-Account' => $account['account_id']]) : $request;
+    }
+
+    private function tenantOf(FlightPayment $payment): ?int
+    {
+        return $payment->tenant_id ? (int) $payment->tenant_id : null;
+    }
+
+    /** Live refunds move real money; they stay off until RAZORPAY_ALLOW_REFUND=true. */
+    public function isGatewayRefundEnabled(?int $tenantId = null): bool
+    {
+        $ready = $tenantId ? $this->isRazorpayReadyFor($tenantId) : $this->isRazorpayConfigured();
+
+        return $ready && ($this->razorpayConfig['allow_refund'] ?? false) === true;
     }
 
     /**
@@ -54,7 +128,7 @@ class FlightPaymentGatewayAdapter
                 : ['status' => 'failed', 'gateway_refund_id' => null, 'message' => 'Mock payments cannot be refunded outside local/testing.'];
         }
 
-        if (! $this->isGatewayRefundEnabled()) {
+        if (! $this->isGatewayRefundEnabled($this->tenantOf($payment))) {
             return ['status' => 'disabled', 'gateway_refund_id' => null, 'message' => 'Online refunds are switched off (RAZORPAY_ALLOW_REFUND=false). Refund the customer manually from the Razorpay dashboard, then mark this refund as processed.'];
         }
 
@@ -63,14 +137,8 @@ class FlightPaymentGatewayAdapter
             return ['status' => 'failed', 'gateway_refund_id' => null, 'message' => 'This payment has no Razorpay payment id, so it cannot be refunded online.'];
         }
 
-        $baseUrl = rtrim($this->razorpayConfig['base_url'] ?? 'https://api.razorpay.com/v1', '/');
         try {
-            $response = Http::baseUrl($baseUrl)
-                ->withOptions(['verify' => $this->razorpayConfig['ca_bundle'] ?? true])
-                ->connectTimeout(5)
-                ->timeout((int) ($this->razorpayConfig['http_timeout_seconds'] ?? 20))
-                ->withBasicAuth($this->razorpayConfig['key_id'], $this->razorpayConfig['key_secret'])
-                ->acceptJson()
+            $response = $this->razorpayClient($this->tenantOf($payment), (int) ($this->razorpayConfig['http_timeout_seconds'] ?? 20))
                 ->asJson()
                 ->post('/payments/' . $paymentId . '/refund', [
                     'amount' => (int) round($amount * 100),
@@ -103,18 +171,12 @@ class FlightPaymentGatewayAdapter
         if (strtolower((string) ($payment->gateway ?: '')) === 'mock') {
             return ['status' => 'processed', 'gateway_refund_id' => $gatewayRefundId, 'message' => null];
         }
-        if (! $this->isRazorpayConfigured() || ! str_starts_with($gatewayRefundId, 'rfnd_')) {
+        if (! $this->isRazorpayReadyFor($this->tenantOf($payment)) || ! str_starts_with($gatewayRefundId, 'rfnd_')) {
             return ['status' => 'pending', 'gateway_refund_id' => $gatewayRefundId, 'message' => 'Refund status cannot be checked online.'];
         }
 
-        $baseUrl = rtrim($this->razorpayConfig['base_url'] ?? 'https://api.razorpay.com/v1', '/');
         try {
-            $response = Http::baseUrl($baseUrl)
-                ->withOptions(['verify' => $this->razorpayConfig['ca_bundle'] ?? true])
-                ->connectTimeout(5)
-                ->timeout((int) ($this->razorpayConfig['http_timeout_seconds'] ?? 20))
-                ->withBasicAuth($this->razorpayConfig['key_id'], $this->razorpayConfig['key_secret'])
-                ->acceptJson()
+            $response = $this->razorpayClient($this->tenantOf($payment), (int) ($this->razorpayConfig['http_timeout_seconds'] ?? 20))
                 ->get('/payments/' . $payment->gateway_transaction_id . '/refunds/' . $gatewayRefundId);
         } catch (\Illuminate\Http\Client\ConnectionException) {
             return ['status' => 'pending', 'gateway_refund_id' => $gatewayRefundId, 'message' => 'Could not reach Razorpay to check the refund. Try again shortly.'];
@@ -152,8 +214,9 @@ class FlightPaymentGatewayAdapter
         if ($gateway === 'mock' && ! app()->environment('local', 'testing')) {
             throw new DomainException('Mock payments are disabled outside local and test environments.');
         }
-        if ($gateway === 'razorpay' && ! $this->isRazorpayConfigured()) {
-            throw new DomainException('Razorpay is not configured. Please contact support.');
+        $account = $gateway === 'razorpay' ? $this->razorpayAccount($this->tenantOf($payment)) : null;
+        if ($gateway === 'razorpay' && ! $account) {
+            throw new DomainException('This agency has not connected a Razorpay account. Please contact the agency.');
         }
 
         if ($gateway === 'mock') {
@@ -169,14 +232,10 @@ class FlightPaymentGatewayAdapter
 
         // Real Razorpay API Order Creation
         $amountPaise = (int) round($orderAmount * 100);
-        $baseUrl = rtrim($this->razorpayConfig['base_url'] ?? 'https://api.razorpay.com/v1', '/');
 
         try {
-            $resp = Http::baseUrl($baseUrl)
-                ->withOptions(['verify' => $this->razorpayConfig['ca_bundle'] ?? true])
-                ->timeout(15)
-                ->withBasicAuth($this->razorpayConfig['key_id'], $this->razorpayConfig['key_secret'])
-                ->acceptJson()
+            // Created in the agency's own Razorpay account, so the money settles there.
+            $resp = $this->razorpayClient($this->tenantOf($payment))
                 ->asJson()
                 ->post('/orders', [
                     'amount'          => $amountPaise,
@@ -195,7 +254,9 @@ class FlightPaymentGatewayAdapter
                 return [
                     'gateway'          => 'razorpay',
                     'gateway_order_id' => $resp->json('id'),
-                    'key_id'           => $this->razorpayConfig['key_id'],
+                    'key_id'           => $account['key_id'],
+                    // The Partner client account the order lives in (null for the agency's own account).
+                    'account_id'       => $account['account_id'],
                     'amount'           => $amountPaise,
                     'currency'         => $payment->currency,
                 ];
@@ -235,7 +296,8 @@ class FlightPaymentGatewayAdapter
         }
 
         // Razorpay HMAC SHA256 Verification
-        $secret = (string) ($this->razorpayConfig['key_secret'] ?? '');
+        // Signed with the key secret of the account the order was made in.
+        $secret = (string) ($this->razorpayAccount($this->tenantOf($payment))['key_secret'] ?? '');
         if (empty($secret)) {
             return false;
         }
@@ -259,17 +321,11 @@ class FlightPaymentGatewayAdapter
 
         $paymentId = $payload['razorpay_payment_id'] ?? $payload['payment_id'] ?? null;
         $orderId = $payload['razorpay_order_id'] ?? $payload['order_id'] ?? null;
-        if (! $paymentId || ! $orderId || ! $this->isRazorpayConfigured()) {
+        if (! $paymentId || ! $orderId || ! $this->isRazorpayReadyFor($this->tenantOf($payment))) {
             return false;
         }
 
-        $baseUrl = rtrim($this->razorpayConfig['base_url'] ?? 'https://api.razorpay.com/v1', '/');
-        $request = Http::baseUrl($baseUrl)
-            ->withOptions(['verify' => $this->razorpayConfig['ca_bundle'] ?? true])
-            ->connectTimeout(5)
-            ->timeout(15)
-            ->withBasicAuth($this->razorpayConfig['key_id'], $this->razorpayConfig['key_secret'])
-            ->acceptJson();
+        $request = $this->razorpayClient($this->tenantOf($payment));
 
         try {
             $response = $request->get('/payments/' . $paymentId);
@@ -321,7 +377,7 @@ class FlightPaymentGatewayAdapter
             'notify' => ['email' => filled($customer['email'] ?? null), 'sms' => filled($customer['contact'] ?? null)],
             'reminder_enable' => false,
             'notes' => ['payment_reference' => (string) $payment->payment_reference, 'booking_id' => (string) $payment->flight_booking_id],
-        ]));
+        ]), $this->tenantOf($payment));
 
         if (! filled($response['id'] ?? null) || ! filled($response['short_url'] ?? null)) {
             throw new DomainException('Razorpay did not return a payment link.');
@@ -333,9 +389,9 @@ class FlightPaymentGatewayAdapter
     /**
      * @return array{status: string, payment_id: ?string, amount_paid: int}
      */
-    public function fetchPaymentLink(string $linkId): array
+    public function fetchPaymentLink(string $linkId, ?int $tenantId = null): array
     {
-        $response = $this->razorpayLinkRequest(fn ($request) => $request->get('/payment_links/' . $linkId));
+        $response = $this->razorpayLinkRequest(fn ($request) => $request->get('/payment_links/' . $linkId), $tenantId);
         $payments = (array) ($response['payments'] ?? []);
 
         return [
@@ -346,27 +402,22 @@ class FlightPaymentGatewayAdapter
     }
 
     /** Best effort: an uncancelled link still stops working at its expiry time. */
-    public function cancelPaymentLink(string $linkId): void
+    public function cancelPaymentLink(string $linkId, ?int $tenantId = null): void
     {
         try {
-            $this->razorpayLinkRequest(fn ($request) => $request->asJson()->post('/payment_links/' . $linkId . '/cancel'));
+            $this->razorpayLinkRequest(fn ($request) => $request->asJson()->post('/payment_links/' . $linkId . '/cancel'), $tenantId);
         } catch (DomainException $error) {
             Log::warning('Razorpay payment link could not be cancelled.', ['link' => $linkId, 'error' => $error->getMessage()]);
         }
     }
 
-    private function razorpayLinkRequest(callable $send): array
+    private function razorpayLinkRequest(callable $send, ?int $tenantId): array
     {
-        if (! $this->isRazorpayConfigured()) {
-            throw new DomainException('Razorpay is not configured, so a payment link cannot be used.');
+        if (! $this->isRazorpayReadyFor($tenantId)) {
+            throw new DomainException('This agency has not connected a Razorpay account, so a payment link cannot be used.');
         }
 
-        $request = Http::baseUrl(rtrim($this->razorpayConfig['base_url'] ?? 'https://api.razorpay.com/v1', '/'))
-            ->withOptions(['verify' => $this->razorpayConfig['ca_bundle'] ?? true])
-            ->connectTimeout(5)
-            ->timeout(15)
-            ->withBasicAuth($this->razorpayConfig['key_id'], $this->razorpayConfig['key_secret'])
-            ->acceptJson();
+        $request = $this->razorpayClient($tenantId);
 
         try {
             $response = $send($request);
@@ -390,19 +441,12 @@ class FlightPaymentGatewayAdapter
         if (strtolower($payment->gateway ?: '') !== 'razorpay' || ! $payment->gateway_order_id) {
             return null;
         }
-        if (! $this->isRazorpayConfigured()) {
-            throw new DomainException('Razorpay is not configured, so the payment cannot be checked.');
+        if (! $this->isRazorpayReadyFor($this->tenantOf($payment))) {
+            throw new DomainException('This agency has not connected a Razorpay account, so the payment cannot be checked.');
         }
 
-        $baseUrl = rtrim($this->razorpayConfig['base_url'] ?? 'https://api.razorpay.com/v1', '/');
-
         try {
-            $response = Http::baseUrl($baseUrl)
-                ->withOptions(['verify' => $this->razorpayConfig['ca_bundle'] ?? true])
-                ->connectTimeout(5)
-                ->timeout(15)
-                ->withBasicAuth($this->razorpayConfig['key_id'], $this->razorpayConfig['key_secret'])
-                ->acceptJson()
+            $response = $this->razorpayClient($this->tenantOf($payment))
                 ->get('/orders/' . $payment->gateway_order_id . '/payments');
         } catch (\Illuminate\Http\Client\ConnectionException $error) {
             throw new DomainException('Razorpay could not be reached, so the payment was not checked. Please retry.');
@@ -430,9 +474,11 @@ class FlightPaymentGatewayAdapter
     /**
      * Verify Webhook signature.
      */
-    public function verifyWebhookSignature(string $rawBody, string $signature, ?string $secret = null): bool
+    public function verifyWebhookSignature(string $rawBody, string $signature, ?string $secret = null, ?int $tenantId = null): bool
     {
-        $webhookSecret = $secret ?: ($this->razorpayConfig['webhook_secret'] ?? '');
+        // An agency on its own Razorpay account signs webhooks with its own secret.
+        $own = $tenantId ? (string) ($this->razorpayAccount($tenantId)['webhook_secret'] ?? '') : '';
+        $webhookSecret = $secret ?: ($own ?: ($this->razorpayConfig['webhook_secret'] ?? ''));
         if (empty($webhookSecret)) {
             return false;
         }

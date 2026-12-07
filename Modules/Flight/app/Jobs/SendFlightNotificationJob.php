@@ -73,7 +73,9 @@ class SendFlightNotificationJob implements ShouldQueue
                     'metadata'           => array_merge($delivery->metadata ?? [], $result['metadata'] ?? []),
                 ]);
             } else {
-                $isLastAttempt = $delivery->attempt_count >= $this->tries;
+                // A channel with no provider connected says retrying won't help.
+                $isLastAttempt = $delivery->attempt_count >= $this->tries
+                    || (($result['retryable'] ?? true) === false);
                 $delivery->update([
                     'status'             => $isLastAttempt ? FlightNotificationStatus::FAILED : FlightNotificationStatus::RETRYING,
                     'failed_at'          => now(),

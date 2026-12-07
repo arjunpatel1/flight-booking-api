@@ -143,6 +143,25 @@ class DirectUpiService
 
                     return;
                 }
+                $walletTopUp = DB::table('flight_wallet_top_up_sessions')->where('tenant_id', $config->tenant_id)
+                    ->where('gateway', 'direct_upi')->where('gateway_order_id', $providerPaymentId)->lockForUpdate()->first();
+                if ($walletTopUp) {
+                    $amountMatches = number_format((float) data_get($payload, 'data.amount'), 2, '.', '') === number_format((float) $walletTopUp->amount, 2, '.', '');
+                    $currencyMatches = strtoupper((string) data_get($payload, 'data.currency')) === $walletTopUp->currency;
+                    $orderReferenceMatches = hash_equals('B2B-WALLET-'.$walletTopUp->uuid, (string) data_get($payload, 'data.merchant_order_id'));
+                    if (! $amountMatches || ! $currencyMatches || ! $orderReferenceMatches) {
+                        $event->update(['processing_status' => 'rejected', 'failure_code' => 'payment_mismatch', 'processed_at' => now()]);
+                        return;
+                    }
+                    if ($eventType === 'payment.verified') {
+                        DB::afterCommit(fn () => app(\Modules\Flight\Http\Controllers\Api\V1\FlightWalletTopUpController::class)->syncDirectUpiTopUp($walletTopUp->uuid));
+                    } elseif (in_array($eventType, ['payment.failed', 'payment.cancelled'], true)) {
+                        DB::table('flight_wallet_top_up_sessions')->where('id', $walletTopUp->id)->where('status', 'awaiting_payment')
+                            ->update(['status' => Str::after($eventType, 'payment.'), 'updated_at' => now()]);
+                    }
+                    $event->update(['processing_status' => 'processed', 'processed_at' => now()]);
+                    return;
+                }
                 $event->update(['processing_status' => 'rejected', 'failure_code' => 'unknown_session', 'processed_at' => now()]);
 
                 return;

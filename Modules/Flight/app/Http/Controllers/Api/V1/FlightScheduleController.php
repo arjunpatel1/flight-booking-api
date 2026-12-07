@@ -4,6 +4,7 @@ namespace Modules\Flight\Http\Controllers\Api\V1;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Modules\Core\Http\Controllers\Controller;
 use Modules\Flight\Services\Catalog\FlightCatalogTenant;
 use Modules\Flight\Models\FlightSchedule;
@@ -38,7 +39,8 @@ class FlightScheduleController extends Controller
 
         $validated = $request->validate([
             'tenant_id' => ['nullable', 'integer'],
-            'route_id' => ['required', 'exists:flight_routes,id'],
+            // One of this agency's own routes.
+            'route_id' => ['required', Rule::exists('flight_routes', 'id')->where('tenant_id', $tenantId)],
             'airline_id' => ['required', FlightCatalogTenant::exists('flight_airlines')],
             'flight_number' => ['required', 'string', 'max:10'],
             'departure_time' => ['required', 'string'],
@@ -51,7 +53,9 @@ class FlightScheduleController extends Controller
             'is_active' => ['nullable', 'boolean'],
         ]);
 
-        $validated['tenant_id'] = $validated['tenant_id'] ?? $tenantId;
+        // Always the signed-in admin's own agency (a Super Admin's chosen one);
+        // a tenant_id sent in the request can't place records in another agency.
+        $validated['tenant_id'] = $tenantId;
         $validated['flight_number'] = strtoupper($validated['flight_number']);
 
         $schedule = FlightSchedule::create($validated);

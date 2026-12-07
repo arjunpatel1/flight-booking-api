@@ -174,6 +174,10 @@ class FlightTicketingService
             $paxCount = max(1, $passengers->count());
             $farePerPax = round((float) $booking->total_amount / $paxCount, 2);
             $airlineCode = $booking->flightInventory?->airline?->iata_code ?? 'AI';
+            // Each traveller's own price (adult, child and infant fares differ)
+            // and the allowance their fare really includes.
+            $pricesByType = (array) data_get($booking->pricing_breakdown, 'passenger_prices', []);
+            $includedBaggage = $this->includedBaggage($booking);
 
             $createdTickets = [];
             $ticketIdx = 0;
@@ -191,11 +195,24 @@ class FlightTicketingService
                     ->where('passenger_id', $pax->id)
                     ->where('category', 'BAGGAGE')
                     ->first();
-                $baggageAllowance = $baggageAncillary ? "{$baggageAncillary->name} ({$baggageAncillary->code})" : '15kg Check-in + 7kg Cabin';
+                $baggageAllowance = $baggageAncillary
+                    ? "{$includedBaggage} + {$baggageAncillary->name} ({$baggageAncillary->code})"
+                    : $includedBaggage;
 
-                // Ticket Number assignment
-                $tktNumber = $ticketNumbers[$ticketIdx] ?? ('098-' . mt_rand(1000000000, 9999999999));
+                // The airline's ticket number when the supplier issued one.
+                // Otherwise the agency's own e-ticket reference: never an
+                // invented number in an airline's (e.g. Air India's 098) range.
+                $eTicketNumber = 'ETKT-' . strtoupper(Str::random(10));
+                $tktNumber = $ticketNumbers[$ticketIdx] ?? $eTicketNumber;
                 $ticketIdx++;
+
+                $paxType = strtolower($pax->passenger_type?->value ?? (string) $pax->passenger_type ?: 'adult');
+                $typePrice = (array) ($pricesByType[$paxType] ?? []);
+                $paxTotal = $typePrice !== [] ? round((float) ($typePrice['unit'] ?? 0), 2) : $farePerPax;
+                $paxTax = $typePrice !== []
+                    ? round((float) ($typePrice['taxes'] ?? 0), 2)
+                    : round((float) data_get($booking->pricing_breakdown, 'taxes', 0) + (float) data_get($booking->pricing_breakdown, 'gst', 0), 2);
+                $paxTax = min($paxTax, $paxTotal);
 
                 // One ticket per passenger per booking: a reschedule reissues the
                 // passenger's exchanged ticket. The amendment keeps the old PNR.
@@ -205,16 +222,16 @@ class FlightTicketingService
                 ], [
                     'tenant_id'                   => $booking->tenant_id,
                     'ticket_number'               => $tktNumber,
-                    'e_ticket_number'             => 'ETKT-' . strtoupper(Str::random(10)),
+                    'e_ticket_number'             => $eTicketNumber,
                     'pnr'                         => $pnr,
                     'supplier_code'               => $supplierCode,
                     'status'                      => TicketStatus::ISSUED,
                     'seat_number'                 => $seatNumber,
                     'baggage_allowance'           => $baggageAllowance,
                     'meal_preference'             => $pax->meal_preference ?: 'Standard',
-                    'fare_amount'                 => $farePerPax,
-                    'tax_amount'                  => 0.00,
-                    'total_amount'                => $farePerPax,
+                    'fare_amount'                 => round($paxTotal - $paxTax, 2),
+                    'tax_amount'                  => $paxTax,
+                    'total_amount'                => $paxTotal,
                     'currency'                    => $booking->currency ?: 'INR',
                     'validating_carrier'          => $airlineCode,
                     'issued_at'                   => now(),
@@ -231,11 +248,10 @@ class FlightTicketingService
                 'ticket_status'              => TicketStatus::ISSUED,
                 'ticketed_at'                => now(),
                 'ticketing_error'            => null,
-                // A manually PNR-managed flight is booked and ticketed, but
-                // the trip itself is not completed until it has been flown.
-                'booking_status'             => $booking->manual_pnr_required
-                    ? BookingStatus::BOOKED
-                    : BookingStatus::COMPLETED,
+                // Ticketed means booked, not completed: the trip is completed
+                // only once it has been flown. COMPLETED here showed future
+                // trips as "Completed" and blocked reschedule/customer cancel.
+                'booking_status'             => BookingStatus::BOOKED,
             ]);
 
             // 8. Generate and store PDF E-Ticket
@@ -306,6 +322,31 @@ class FlightTicketingService
     public function generateEticketPdf(FlightBooking $booking): string
     {
         return $this->pdfService->generate($booking);
+    }
+
+    /**
+     * The baggage the booked fare includes: the fare's own allowance, else its
+     * fare family's (Fare Families → baggage), e.g. "20kg Check-in + 7kg Cabin".
+     */
+    protected function includedBaggage(FlightBooking $booking): string
+    {
+        $fare = $booking->flightFare;
+        $allowance = (array) ($fare?->baggage ?? []);
+        if ((float) ($allowance['checkin_kg'] ?? 0) <= 0 && (float) ($allowance['cabin_kg'] ?? 0) <= 0) {
+            $allowance = (array) ($fare?->fareFamily?->baggage_allowance ?? []);
+        }
+
+        $checkIn = (float) ($allowance['checkin_kg'] ?? 0);
+        $cabin = (float) ($allowance['cabin_kg'] ?? 0);
+        if ($checkIn <= 0 && $cabin <= 0) {
+            return 'As per airline policy';
+        }
+
+        $kg = fn (float $value) => rtrim(rtrim(number_format($value, 1, '.', ''), '0'), '.') . 'kg';
+
+        return $checkIn > 0
+            ? "{$kg($checkIn)} Check-in + {$kg($cabin)} Cabin"
+            : "{$kg($cabin)} Cabin only";
     }
 
     protected function resolveSupplier(string $supplierCode): SupplierInterface

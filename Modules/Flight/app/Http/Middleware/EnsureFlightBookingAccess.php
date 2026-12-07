@@ -27,6 +27,9 @@ class EnsureFlightBookingAccess
 {
     public const HEADER = 'X-Booking-Token';
 
+    /** Request attribute holding the booking the request was cleared for. */
+    public const ATTRIBUTE = 'flight_booking_access';
+
     public function __construct(private readonly FlightCustomerOtpService $customers) {}
 
     public function handle(Request $request, Closure $next): Response
@@ -34,6 +37,10 @@ class EnsureFlightBookingAccess
         $booking = $this->resolveBooking($request);
 
         abort_unless($booking && $this->allows($request, $booking), Response::HTTP_NOT_FOUND, 'Booking not found.');
+
+        // The booking this request was cleared for. Controllers use it instead
+        // of looking the identifier up again under different rules.
+        $request->attributes->set(self::ATTRIBUTE, $booking);
 
         return $next($request);
     }

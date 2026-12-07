@@ -21,10 +21,18 @@ class RestrictB2BPartnerAccess
     /** Signed-in flight endpoints a partner may call (relative to api/v1/flight/). */
     private const PARTNER_ROUTES = [
         'b2b/workspace',
+        'b2b/wallet/top-ups/options',
+        'b2b/wallet/top-ups',
+        'b2b/wallet/top-ups/{uuid}/verify',
+        'b2b/wallet/top-ups/{uuid}/status',
         'b2b/bookings',
+        'b2b/trips',
         'b2b/bookings/{identifier}/pay-wallet',
+        'b2b/bookings/{identifier}/cancellation-quote',
         'b2b/bookings/{identifier}/cancel',
         'b2b/inventory',
+        // Their own wallet's statement only (resolved from the login, no id).
+        'b2b/wallet/statement',
         // Their own record only: the controller refuses any other agent's id.
         'b2b/agents/{id}/profile',
         'b2b/agents/{id}/wallet',

@@ -9,6 +9,7 @@ use Modules\Flight\Enums\AmendmentStatus;
 use Modules\Flight\Enums\AmendmentType;
 use Modules\Flight\Enums\BookingStatus;
 use Modules\Flight\Enums\FlightPaymentStatus;
+use Modules\Flight\Enums\PassengerType;
 use Modules\Flight\Enums\PaymentStatus;
 use Modules\Flight\Enums\RefundMethod;
 use Modules\Flight\Enums\RefundStatus;
@@ -159,6 +160,14 @@ class FlightServicingService
                 ];
             }
 
+            // 1b. This path refunds money and gives seats back. A booking nobody
+            // paid for has neither: it is closed by cancelUnpaidBooking(), which
+            // releases its hold once, instead of creating a refund for money
+            // never received and returning its seats twice.
+            if ($this->isUnpaid($booking)) {
+                throw new DomainException("Booking {$booking->booking_reference} has not been paid; cancel it without a refund.");
+            }
+
             // 2. Authoritative Quote
             $quote = $fullRefund ? $this->fullRefundQuote($booking) : $this->quoteCancellation($booking);
             $cancellationFee = $quote['cancellation_fee'];
@@ -183,7 +192,8 @@ class FlightServicingService
             }
 
             // 4. Release Inventory
-            $paxCount = max(1, $booking->passengers()->count() ?: ($booking->pax_count_adult + $booking->pax_count_child));
+            // Infants sit on a lap and never took a seat, so they give none back.
+            $paxCount = $this->seatsTaken($booking);
             if ($booking->flight_inventory_id) {
                 $inv = FlightInventory::where('id', $booking->flight_inventory_id)->first();
                 if ($inv) {
@@ -207,6 +217,9 @@ class FlightServicingService
             // payment_status becomes REFUNDED only once money is actually
             // returned (markRefundSettled), not when a refund is merely requested.
             $booking->save();
+
+            // Its coupon / discount use is given back to the offer's limit.
+            app(\Modules\Flight\Services\Booking\FlightOfferService::class)->releaseForBooking($booking);
 
             // 7. Process Refund & Ledger Entry (Strict Idempotency Guard)
             $refund = null;
@@ -233,10 +246,11 @@ class FlightServicingService
                     $gatewayRefundId = null;
                     $walletTxnId = null;
 
-                    // Check if payment was from B2B Agency Wallet
-                    $wallet = FlightB2BWallet::where('tenant_id', $booking->tenant_id)->first();
+                    // Paid from a B2B wallet: refund that same wallet (the
+                    // agent's), never just the tenant's first wallet.
                     $paymentMethod = is_object($payment?->payment_method) ? $payment->payment_method->value : (string) ($payment?->payment_method ?? '');
                     $isWalletPayment = (strtoupper($paymentMethod) === 'WALLET');
+                    $wallet = $isWalletPayment ? $this->payingWallet($booking, $payment) : null;
 
                     if ($isWalletPayment && $wallet !== null) {
                         $refundMethod = RefundMethod::WALLET;
@@ -300,6 +314,10 @@ class FlightServicingService
                 }
             }
 
+            // 7b. A cancelled booking earns no commission: take back what was
+            //     paid out to the agent's wallet when it was booked.
+            $commissionReversal = $this->reverseCommission($booking, $actor);
+
             // 8. Create Amendment Audit Record
             FlightBookingAmendment::create([
                 'tenant_id'                    => $booking->tenant_id,
@@ -339,7 +357,11 @@ class FlightServicingService
                 'refund_method'     => $refund?->refund_method?->value ?? 'NONE',
                 'refund_status'     => $refund?->status?->value ?? 'NONE',
                 'wallet_credited'   => $refundTxn !== null,
-                'wallet_balance'    => $refundTxn?->closing_balance,
+                // After a commission take-back, that is the wallet's latest balance.
+                'wallet_balance'    => $commissionReversal && $refundTxn && $commissionReversal->debit_wallet_id === $refundTxn->credit_wallet_id
+                    ? $commissionReversal->closing_balance
+                    : $refundTxn?->closing_balance,
+                'commission_reversed' => $commissionReversal ? (float) $commissionReversal->amount : 0.0,
                 'cancelled_at'      => $booking->cancelled_at->toIso8601String(),
                 'applied_rule'      => $quote['applied_rule'] ?? null,
                 'breakdown'         => $quote['breakdown'] ?? [],
@@ -356,6 +378,73 @@ class FlightServicingService
         unset($result['refund_id']);
 
         return $result;
+    }
+
+    /**
+     * Money arrived for a booking that can't be honoured: it was already
+     * cancelled or had failed, or its seats were sold while the payment was
+     * pending. The booking stays closed (its seats are not touched) and
+     * everything paid goes back to where it came from. Call inside the
+     * payment's transaction; the gateway refund is sent after it commits.
+     */
+    public function refundPaymentThatCannotBeHonoured(FlightBooking $booking, FlightPayment $payment, string $why): FlightRefund
+    {
+        $existing = FlightRefund::where('flight_payment_id', $payment->id)
+            ->where('refund_type', 'UNCONFIRMED_PAYMENT')
+            ->first();
+        if ($existing) {
+            return $existing;
+        }
+
+        $booking = FlightBooking::whereKey($booking->id)->lockForUpdate()->firstOrFail();
+        if (! $booking->booking_status->isTerminal()) {
+            $booking->booking_status = BookingStatus::CANCELLED;
+            $booking->cancelled_at = now();
+            $booking->cancellation_reason = $why;
+        }
+        $booking->cancellation_fee = 0;
+        $booking->refunded_amount = round((float) $booking->refunded_amount + (float) $payment->amount, 2);
+        $booking->save();
+
+        $refund = FlightRefund::create([
+            'tenant_id'         => $booking->tenant_id,
+            'flight_booking_id' => $booking->id,
+            'flight_payment_id' => $payment->id,
+            'refund_reference'  => 'REF-' . strtoupper(Str::random(10)),
+            'refund_type'       => 'UNCONFIRMED_PAYMENT',
+            'refund_method'     => RefundMethod::GATEWAY,
+            'original_amount'   => (float) $payment->amount,
+            'cancellation_penalty' => 0,
+            'refund_amount'     => (float) $payment->amount,
+            'currency'          => $payment->currency ?: ($booking->currency ?: 'INR'),
+            'status'            => RefundStatus::PENDING,
+            'reason'            => $why,
+            'audit_meta'        => [
+                'actor'             => 'system',
+                'booking_reference' => $booking->booking_reference,
+                'payment_reference' => $payment->payment_reference,
+                'applied_rule'      => 'Payment received for a booking that could not be confirmed: full refund.',
+            ],
+        ]);
+
+        \Illuminate\Support\Facades\Log::warning('Flight payment received for a booking that cannot be confirmed; refunding it in full', [
+            'booking' => $booking->booking_reference,
+            'payment' => $payment->payment_reference,
+            'amount'  => (float) $payment->amount,
+            'reason'  => $why,
+        ]);
+
+        $refundId = $refund->id;
+        DB::afterCommit(function () use ($refundId): void {
+            try {
+                $this->processGatewayRefund(FlightRefund::findOrFail($refundId));
+            } catch (\Throwable $e) {
+                // Left PENDING/FAILED on the refund for staff to retry.
+                report($e);
+            }
+        });
+
+        return $refund;
     }
 
     /**
@@ -593,7 +682,7 @@ class FlightServicingService
         $currentInv = $booking->flightInventory;
         $currentAmount = (float) $booking->total_amount;
         $rescheduleFee = (float) $eligibility['reschedule_fee'];
-        $paxCount = $this->seatCount($booking);
+        $paxCount = $this->seatsTaken($booking);
         $paidByWallet = $this->isPaidByWallet($booking);
         $currentDate = $this->bookingDeparture($booking)?->toDateString();
 
@@ -726,7 +815,8 @@ class FlightServicingService
             $priced['departure_at'] = $departureAt;
             $priced['change'] = $change;
             $paidByWallet = $this->isPaidByWallet($booking);
-            $wallet = $paidByWallet ? FlightB2BWallet::where('tenant_id', $booking->tenant_id)->first() : null;
+            // Charge / refund the wallet that paid (the agent's), not the tenant's first wallet.
+            $wallet = $paidByWallet ? $this->payingWallet($booking) : null;
 
             if ($priced['additional_charge'] > 0 && ! $wallet) {
                 $pendingAmendmentId = $this->holdSeatForPaymentLink($booking, $newInventory, $priced, $rescheduleFee, $reason, $actor)->id;
@@ -810,7 +900,7 @@ class FlightServicingService
                     'refund_due'              => $priced['refund_due'],
                     'refund_reference'        => $refundRecord?->refund_reference,
                     'payment_txn_id'          => $reschedulePaymentTxn?->id,
-                    'pax_count'               => $this->seatCount($booking),
+                    'pax_count'               => $this->seatsTaken($booking),
                     'change_type'             => $priced['change']['type'],
                     'previous_cabin'          => $priced['change']['current_cabin'],
                     'new_cabin'               => strtoupper((string) $newInventory->cabin_class),
@@ -860,7 +950,7 @@ class FlightServicingService
             return 'released';
         }
 
-        $link = $this->gatewayAdapter->fetchPaymentLink($linkId);
+        $link = $this->gatewayAdapter->fetchPaymentLink($linkId, $booking->tenant_id ? (int) $booking->tenant_id : null);
         if ($link['status'] === 'paid') {
             $this->completePendingReschedule($pending, $link['payment_id'], $link['amount_paid']);
 
@@ -884,7 +974,7 @@ class FlightServicingService
         }
 
         $pending = $this->pendingReschedule($booking);
-        $this->gatewayAdapter->cancelPaymentLink($pending->audit_trail['payment_link_id']);
+        $this->gatewayAdapter->cancelPaymentLink($pending->audit_trail['payment_link_id'], $booking->tenant_id ? (int) $booking->tenant_id : null);
         $this->releasePendingReschedule($pending, 'Cancelled by staff or by cancelling the booking.');
 
         return 'released';
@@ -1033,7 +1123,7 @@ class FlightServicingService
 
     private function holdSeatForPaymentLink(FlightBooking $booking, FlightInventory $newInventory, array $priced, float $rescheduleFee, string $reason, string $actor): FlightBookingAmendment
     {
-        $seats = $this->seatCount($booking);
+        $seats = $this->seatsTaken($booking);
         $this->seatPool->take($newInventory, $priced['departure_at']->toDateString(), $seats);
 
         $payment = FlightPayment::create([
@@ -1174,7 +1264,7 @@ class FlightServicingService
     /** Swap seats and rewrite the booking for the new flight. */
     private function moveBookingToFlight(FlightBooking $booking, FlightInventory $newInventory, array $priced, bool $seatAlreadyHeld): array
     {
-        $seats = $this->seatCount($booking);
+        $seats = $this->seatsTaken($booking);
         $previousInventoryId = $booking->flight_inventory_id;
         $previousItinerary = $booking->itinerary;
         $previousPnr = $booking->pnr;
@@ -1315,7 +1405,7 @@ class FlightServicingService
             $departure->isPast() => 'This flight has already departed.',
             ! $originCode || ! $destinationCode => "This booking's route is unknown, so it cannot be rescheduled.",
             strtoupper((string) $newOrigin) !== $originCode || strtoupper((string) $newDestination) !== $destinationCode => 'A booking can only move to a flight on the same route.',
-            $this->seatPool->available($newInventory, $date) < $this->seatCount($booking) => "Insufficient seats available on replacement flight: required {$this->seatCount($booking)}, available {$this->seatPool->available($newInventory, $date)}.",
+            $this->seatPool->available($newInventory, $date) < $this->seatsTaken($booking) => "Insufficient seats available on replacement flight: required {$this->seatsTaken($booking)}, available {$this->seatPool->available($newInventory, $date)}.",
             default => null,
         };
 
@@ -1367,6 +1457,18 @@ class FlightServicingService
         ];
     }
 
+    /**
+     * Seats the booking occupies: adults and children. Infants travel on a
+     * lap, so they never take a seat and never give one back.
+     */
+    private function seatsTaken(FlightBooking $booking): int
+    {
+        $seated = $booking->passengers()->where('passenger_type', '!=', PassengerType::INFANT->value)->count();
+
+        return max(1, $seated ?: ((int) $booking->pax_count_adult + (int) $booking->pax_count_child));
+    }
+
+    /** Everyone on the booking, infants included (for per-passenger prices). */
     private function seatCount(FlightBooking $booking): int
     {
         return max(1, $booking->passengers()->count() ?: ((int) $booking->pax_count_adult + (int) $booking->pax_count_child));
@@ -1381,6 +1483,113 @@ class FlightServicingService
         $method = is_object($payment?->payment_method) ? $payment->payment_method->value : (string) ($payment?->payment_method ?? '');
 
         return strtoupper($method) === 'WALLET';
+    }
+
+    /**
+     * Take back the commission paid to an agent's wallet for a booking that is
+     * now cancelled. Uses the original payout (reference COMM-<booking ref>) for
+     * the wallet and amount; the COMM-REV- reference can be used only once, so
+     * it is never taken back twice. If the wallet holds less than the
+     * commission, takes what is there and logs the rest (a cancellation is
+     * never blocked by it).
+     */
+    private function reverseCommission(FlightBooking $booking, string $actor): ?\Modules\Flight\Models\FlightWalletTransaction
+    {
+        $payout = \Modules\Flight\Models\FlightWalletTransaction::where('tenant_id', $booking->tenant_id)
+            ->where('reference', 'COMM-' . $booking->booking_reference)
+            ->where('type', \Modules\Flight\Enums\WalletTransactionType::COMMISSION->value)
+            ->first();
+        if (! $payout || ! $payout->credit_wallet_id) {
+            return null;
+        }
+
+        $reversalRef = 'COMM-REV-' . $booking->booking_reference;
+        $already = \Modules\Flight\Models\FlightWalletTransaction::where('tenant_id', $booking->tenant_id)
+            ->where('reference', $reversalRef)
+            ->first();
+        if ($already) {
+            return $already;
+        }
+
+        $wallet = FlightB2BWallet::where('tenant_id', $booking->tenant_id)->find($payout->credit_wallet_id);
+        if (! $wallet) {
+            return null;
+        }
+
+        $commission = round((float) $payout->amount, 2);
+        $amount = round(min($commission, max(0.0, (float) $wallet->available_credit)), 2);
+        if ($amount < $commission) {
+            \Illuminate\Support\Facades\Log::warning('Commission take-back on cancellation was short: the wallet did not hold enough.', [
+                'booking_reference' => $booking->booking_reference,
+                'commission'        => $commission,
+                'taken_back'        => $amount,
+                'wallet_id'         => $wallet->id,
+            ]);
+        }
+        if ($amount <= 0) {
+            return null;
+        }
+
+        return $this->walletLedgerService->debit(
+            wallet:        $wallet,
+            amount:        $amount,
+            reference:     $reversalRef,
+            actor:         $actor,
+            // Reverses the agency's commission expense booked by the payout.
+            contraAccount: 'TENANT:COMMISSION_EXPENSE',
+            description:   "Commission taken back: booking {$booking->booking_reference} was cancelled",
+            metadata:      [
+                'booking_reference' => $booking->booking_reference,
+                'commission'        => $commission,
+                'payout_reference'  => $payout->reference,
+            ],
+        );
+    }
+
+    /**
+     * The wallet that actually paid for this booking. Refunds and reschedule
+     * charges must use it; the first wallet in the tenant is usually the
+     * agency's own, not the agent who paid.
+     *
+     * Found from the payment's wallet transaction (exact), else from the
+     * payment's payer (owner type + id). Refuses to guess: a wallet payment
+     * whose wallet can't be found stops here rather than paying someone else.
+     */
+    private function payingWallet(FlightBooking $booking, ?FlightPayment $payment = null): FlightB2BWallet
+    {
+        $payment ??= FlightPayment::where('flight_booking_id', $booking->id)
+            ->where('status', FlightPaymentStatus::COMPLETED)
+            ->orderByDesc('amount')
+            ->first();
+
+        $walletId = $payment?->gateway_transaction_id
+            ? \Modules\Flight\Models\FlightWalletTransaction::where('tenant_id', $booking->tenant_id)
+                ->where('transaction_id', $payment->gateway_transaction_id)
+                ->value('debit_wallet_id')
+            : null;
+        $wallet = $walletId
+            ? FlightB2BWallet::where('tenant_id', $booking->tenant_id)->find($walletId)
+            : null;
+
+        if (! $wallet && $payment?->payer_type && $payment?->payer_id) {
+            $wallet = FlightB2BWallet::where('tenant_id', $booking->tenant_id)
+                ->where('owner_type', strtoupper((string) $payment->payer_type))
+                ->where('owner_id', $payment->payer_id)
+                ->first();
+        }
+
+        // Older payments may lack both links: only when the tenant has a single
+        // wallet is there nothing to guess.
+        if (! $wallet) {
+            $candidates = FlightB2BWallet::where('tenant_id', $booking->tenant_id)->limit(2)->get();
+            $wallet = $candidates->count() === 1 ? $candidates->first() : null;
+        }
+
+        if (! $wallet) {
+            throw new DomainException('The wallet that paid for this booking could not be found, so no money was moved. Please contact support.');
+        }
+
+        return $wallet;
     }
 
     /** When the booked flight departs: the booking's own date, with the flight's time. */

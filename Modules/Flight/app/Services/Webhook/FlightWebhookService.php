@@ -107,9 +107,9 @@ class FlightWebhookService
         }
 
         // 3. Process Event atomically
-        return DB::transaction(function () use ($webhookRecord, $provider, $eventType, $payload, $rawBody, $eventId) {
+        return DB::transaction(function () use ($webhookRecord, $provider, $eventType, $payload, $rawBody, $eventId, $headers) {
             try {
-                $processResult = $this->processEventPayload($provider, $eventType, $payload, $rawBody);
+                $processResult = $this->processEventPayload($provider, $eventType, $payload, $rawBody, $headers);
 
                 $webhookRecord->update([
                     'status'       => FlightWebhookStatus::PROCESSED,
@@ -142,18 +142,17 @@ class FlightWebhookService
     /**
      * Dispatch domain logic based on event type.
      */
-    protected function processEventPayload(string $provider, string $eventType, array $payload, string $rawBody): array
+    protected function processEventPayload(string $provider, string $eventType, array $payload, string $rawBody, array $headers = []): array
     {
         $normalizedType = strtolower($eventType);
 
-        // A. Payment Success Events
-        if (in_array($normalizedType, ['payment.captured', 'payment.authorized', 'charge.succeeded', 'payment_intent.succeeded'], true)) {
-            return $this->handlePaymentSuccessWebhook($provider, $payload, $rawBody);
-        }
-
-        // B. Payment Failure Events
-        if (in_array($normalizedType, ['payment.failed', 'charge.failed', 'payment_intent.payment_failed'], true)) {
-            return $this->handlePaymentFailedWebhook($provider, $payload, $rawBody);
+        // A/B. Payment events go to the one payment webhook processor (the same
+        // as /payments/webhook/{gateway}). It confirms a booking only when the
+        // money was captured for the full order amount and currency, settles
+        // every flight of a trip together, and leaves an only-authorised
+        // payment unpaid. handlePaymentSuccessWebhook() did none of that.
+        if (in_array($normalizedType, ['payment.captured', 'payment.authorized', 'order.paid', 'charge.succeeded', 'payment_intent.succeeded', 'payment.failed', 'charge.failed', 'payment_intent.payment_failed'], true)) {
+            return $this->paymentService->processWebhook($provider, $payload, $rawBody, $this->signatureHeader($headers));
         }
 
         // C. Notification Provider Delivery Callbacks
@@ -167,7 +166,18 @@ class FlightWebhookService
         }
 
         // E. Fallback delegate to PaymentService webhook processor
-        return $this->paymentService->processWebhook($provider, $payload, $rawBody);
+        return $this->paymentService->processWebhook($provider, $payload, $rawBody, $this->signatureHeader($headers));
+    }
+
+    /** The gateway signature header, already checked by verifySignature(), for the payment processor. */
+    protected function signatureHeader(array $headers): ?string
+    {
+        $signature = $headers['x-razorpay-signature'] ?? ($headers['X-Razorpay-Signature'] ?? null);
+        if (is_array($signature)) {
+            $signature = $signature[0] ?? null;
+        }
+
+        return filled($signature) ? (string) $signature : null;
     }
 
     /**
@@ -210,7 +220,10 @@ class FlightWebhookService
             $paidBookingStatus = $booking->manual_pnr_required && empty($booking->pnr)
                 ? BookingStatus::PNR_PENDING
                 : BookingStatus::CONFIRMED;
-            if ($booking->booking_status !== $paidBookingStatus && $booking->booking_status !== BookingStatus::COMPLETED) {
+            // A late or repeated webhook must not pull an already ticketed
+            // (BOOKED) or flown (COMPLETED) booking back to a paid-only state.
+            $alreadyPastPaid = in_array($booking->booking_status, [BookingStatus::BOOKED, BookingStatus::COMPLETED], true);
+            if ($booking->booking_status !== $paidBookingStatus && ! $alreadyPastPaid) {
                 $booking->update([
                     'payment_status'    => \Modules\Flight\Enums\PaymentStatus::PAID,
                     'booking_status'    => $paidBookingStatus,
@@ -324,7 +337,13 @@ class FlightWebhookService
             return false;
         }
 
-        $webhookSecret = $secret ?: (config('flight.payments.razorpay.webhook_secret') ?: config('payment.gateways.razorpay.webhook_secret'));
+        // An agency on its own Razorpay account signs with its own webhook secret.
+        $payload = json_decode($rawBody, true);
+        $tenantId = is_array($payload) ? $this->paymentService->webhookTenantId($payload) : null;
+        $agencySecret = $tenantId
+            ? (string) (app(\Modules\Flight\Services\Payment\FlightPaymentGatewayAdapter::class)->razorpayAccount($tenantId)['webhook_secret'] ?? '')
+            : '';
+        $webhookSecret = $secret ?: ($agencySecret ?: (config('flight.payments.razorpay.webhook_secret') ?: config('payment.gateways.razorpay.webhook_secret')));
         if (empty($webhookSecret) && app()->environment('local', 'testing')) {
             $webhookSecret = 'secret_test_webhook';
         }
