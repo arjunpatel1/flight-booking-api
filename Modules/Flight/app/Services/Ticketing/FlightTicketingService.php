@@ -319,9 +319,9 @@ class FlightTicketingService
     /**
      * Download or return raw binary PDF of the e-ticket.
      */
-    public function generateEticketPdf(FlightBooking $booking): string
+    public function generateEticketPdf(FlightBooking $booking, array $hide = []): string
     {
-        return $this->pdfService->generate($booking);
+        return $this->pdfService->generate($booking, $hide);
     }
 
     /**

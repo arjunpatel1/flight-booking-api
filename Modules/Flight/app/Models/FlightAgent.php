@@ -37,6 +37,7 @@ class FlightAgent extends Model
         'credit_limit',
         'credit_balance',
         'commission_rate',
+        'ticket_hidden_sections',
         'notes',
         'suspended_at',
         'suspended_reason',
@@ -47,6 +48,7 @@ class FlightAgent extends Model
         'credit_limit'    => 'float',
         'credit_balance'  => 'float',
         'commission_rate' => 'float',
+        'ticket_hidden_sections' => 'array',
         'suspended_at'    => 'datetime',
     ];
 

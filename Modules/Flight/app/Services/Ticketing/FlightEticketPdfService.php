@@ -6,6 +6,7 @@ use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Modules\Flight\Enums\FlightPaymentMethod;
 use Modules\Flight\Enums\FlightPaymentStatus;
+use Modules\Flight\Models\FlightAgent;
 use Modules\Flight\Models\FlightBooking;
 use Modules\Flight\Services\Branding\FlightTenantBrand;
 use Modules\Saas\Models\Tenant;
@@ -13,49 +14,79 @@ use Throwable;
 
 class FlightEticketPdfService
 {
-    private const DEFAULT_TICKET_ADVISORY = "Passengers should arrive at the departure terminal at least 2 hours before domestic flights and 3 hours before international flights.\nCarry valid government-issued photo identification for airport entry and security clearance.\nCheck-in counters close 60 minutes before departure and boarding gates close 20 minutes before departure.\nBaggage allowances, changes, cancellations, and refunds are subject to the selected fare family and the operating carrier's conditions of carriage.";
+    /**
+     * Ticket sections a B2B agent can switch off before viewing or downloading.
+     * Flight, passenger, PNR and ticket number always print.
+     */
+    public const HIDEABLE_SECTIONS = ['logo', 'fare', 'payment', 'baggage_meal', 'dangerous_goods', 'travel_notes', 'agency_contact'];
+
+    /**
+     * Saved with the switches above but turns something on: the ticket names the
+     * B2B agent's own agency (name, phone, email) as the issuer instead of the
+     * agency the agent buys from, so the agent can hand it to their customer.
+     */
+    public const ISSUE_AS_AGENT = 'issue_as_agent';
+
+    private const DEFAULT_TICKET_ADVISORY ="Passengers should arrive at the departure terminal at least 2 hours before domestic flights and 3 hours before international flights.\nCarry valid government-issued photo identification for airport entry and security clearance.\nCheck-in counters close 60 minutes before departure and boarding gates close 20 minutes before departure.\nBaggage allowances, changes, cancellations, and refunds are subject to the selected fare family and the operating carrier's conditions of carriage.";
 
     /**
      * Generate E-Ticket PDF binary for a confirmed and ticketed booking.
      */
-    public function generate(FlightBooking $booking): string
+    public function generate(FlightBooking $booking, array $hide = []): string
     {
+        $hide = $this->hideableSections($hide);
         $booking->loadMissing(['passengers.ticket', 'tickets', 'ancillaries', 'flightInventory.airline', 'flightInventory.originAirport', 'flightInventory.destinationAirport']);
 
-        $html = $this->renderHtml($booking);
+        $html = $this->renderHtml($booking, $hide);
 
-        // 1. Direct Chrome / Edge Headless CLI (Fastest, 100% Vector Quality, Full CSS/SVG Support)
-        $chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-        if (! file_exists($chromePath)) {
-            $chromePath = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-        }
+        // 1. Headless Chrome / Chromium / Edge: the full ticket layout as a PDF.
+        $chromePath = $this->pdfBrowserPath();
 
-        if (file_exists($chromePath)) {
+        if ($chromePath !== null) {
+            $workDir = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'etkt_' . bin2hex(random_bytes(8));
             try {
-                $tempHtml = tempnam(sys_get_temp_dir(), 'etkt_h_') . '.html';
-                $tempPdf = tempnam(sys_get_temp_dir(), 'etkt_p_') . '.pdf';
+                @mkdir($workDir, 0700, true);
+                $tempHtml = $workDir . DIRECTORY_SEPARATOR . 'ticket.html';
+                $tempPdf = $workDir . DIRECTORY_SEPARATOR . 'ticket.pdf';
                 file_put_contents($tempHtml, $html);
 
-                $cmd = sprintf('"%s" --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf="%s" "%s" 2>&1', $chromePath, $tempPdf, $tempHtml);
+                $args = ['--headless=new', '--disable-gpu', '--no-pdf-header-footer',
+                    // Its own profile folder: a server account often has no home folder to write to.
+                    '--user-data-dir=' . $workDir . DIRECTORY_SEPARATOR . 'profile'];
+                if (DIRECTORY_SEPARATOR === '/') {
+                    // Linux servers (and containers) usually can't run Chrome's sandbox.
+                    $args[] = '--no-sandbox';
+                    $args[] = '--disable-dev-shm-usage';
+                }
+                $args[] = '--print-to-pdf=' . $tempPdf;
+                $cmd = escapeshellarg($chromePath) . ' ' . implode(' ', array_map('escapeshellarg', $args)) . ' ' . escapeshellarg($tempHtml) . ' 2>&1';
                 exec($cmd, $output, $returnCode);
 
                 if ($returnCode === 0 && file_exists($tempPdf) && filesize($tempPdf) > 1000) {
                     $pdfContent = file_get_contents($tempPdf);
-                    @unlink($tempHtml);
-                    @unlink($tempPdf);
-                    $this->storePdfIfConfigured($booking, $pdfContent);
+                    if ($hide === []) {
+                        $this->storePdfIfConfigured($booking, $pdfContent);
+                    }
                     return $pdfContent;
                 }
-                @unlink($tempHtml);
-                @unlink($tempPdf);
+                Log::warning('Browser PDF generation gave no PDF; using the plain PDF instead.', [
+                    'browser' => $chromePath,
+                    'exit_code' => $returnCode,
+                    'output' => implode("\n", array_slice((array) $output, -5)),
+                ]);
             } catch (Throwable $e) {
                 Log::warning('Chrome CLI PDF generation failed: ' . $e->getMessage());
+            } finally {
+                $this->removeDirectory($workDir);
             }
         }
 
         // Pure PHP PDF-1.4 Standard Generation Fallback (Guaranteed to produce valid PDF bytes)
-        $pdfContent = $this->generatePurePdf($booking);
-        $this->storePdfIfConfigured($booking, $pdfContent);
+        $pdfContent = $this->generatePurePdf($booking, $hide);
+        // Only the full ticket is archived; a trimmed copy is made for one download.
+        if ($hide === []) {
+            $this->storePdfIfConfigured($booking, $pdfContent);
+        }
 
         return $pdfContent;
     }
@@ -63,8 +94,11 @@ class FlightEticketPdfService
     /**
      * Render authentic, professional 2-page E-Ticket layout.
      */
-    public function renderHtml(FlightBooking $booking): string
+    public function renderHtml(FlightBooking $booking, array $hide = []): string
     {
+        $hide = $this->hideableSections($hide);
+        $show = fn (string $section): bool => ! in_array($section, $hide, true);
+        $asAgent = in_array(self::ISSUE_AS_AGENT, $hide, true) && $this->bookingAgent($booking) !== null;
         $advisoryLines = $this->ticketAdvisory($booking);
         $advisoryHtml = implode("\n", array_map(
             fn (string $line): string => '<p>' . htmlspecialchars($line, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</p>',
@@ -72,7 +106,9 @@ class FlightEticketPdfService
         ));
         // The logo the agency uploaded in System Settings → Logo. Without one, the
         // agency's name is printed as text (set below, once the name is known).
-        $brandLogo = app(FlightTenantBrand::class)->logoDataUri($booking->tenant_id ? (int) $booking->tenant_id : null);
+        // Issued as the agent's agency: never the selling agency's logo; the
+        // agent's agency name is printed as text instead.
+        $brandLogo = $asAgent ? null : app(FlightTenantBrand::class)->logoDataUri($booking->tenant_id ? (int) $booking->tenant_id : null);
         // Escaped: it can be a URL typed in at tenant creation, not only a data URI.
         $brandLogo = $brandLogo ? htmlspecialchars($brandLogo, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : null;
         $brandLogoPage1 = $brandLogo ? '<img src="' . $brandLogo . '" alt="Logo" style="height:56px;width:56px;object-fit:contain;border-radius:50%;">' : null;
@@ -81,8 +117,10 @@ class FlightEticketPdfService
         // Nothing is invented: a missing value shows as "Not assigned",
         // "Not yet issued" or similar instead of a made-up seat, time or price.
         $t = array_map(
-            fn ($value) => is_string($value) ? htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : $value,
-            $this->ticketData($booking)
+            fn ($value) => is_string($value)
+                ? htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+                : (is_array($value) ? array_map(fn ($row) => array_map(fn ($cell) => htmlspecialchars((string) $cell, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), (array) $row), $value) : $value),
+            $this->ticketData($booking, $asAgent)
         );
 
         $pnr = $t['pnr'];
@@ -125,7 +163,49 @@ class FlightEticketPdfService
         ]));
         $brandLogoPage1 ??= '<div style="font-family:Segoe UI,Arial,sans-serif;font-size:20px;font-weight:900;color:#0369a1;">' . $agencyName . '</div>';
         $brandLogoPage2 ??= '<div style="font-family:Segoe UI,Arial,sans-serif;font-size:17px;font-weight:900;color:#0369a1;">' . $agencyName . '</div>';
-        $manageBookingHtml = $t['manage_url'] !== ''
+        // "Agency details" off removes the agency entirely: issuing office, "Issued
+        // by", the My Bookings link, the closing banner and its phone/email, and the
+        // agency name standing in for a missing logo.
+        $agencyShown = $show('agency_contact');
+        if (! $show('logo') || (! $agencyShown && $brandLogo === null)) {
+            $brandLogoPage1 = $brandLogoPage2 = '';
+        }
+        $wishText = $agencyShown
+            ? "Thank you for choosing {$agencyName}. We wish you a safe and pleasant flight!"
+            : 'We wish you a safe and pleasant flight!';
+        $baggageLineHtml = $show('baggage_meal') ? '<div><span class="sub-lbl">Baggage:</span> ' . $baggageText . '</div>' : '';
+        $mealLineHtml = $show('baggage_meal')
+            ? '<div class="ssr-line"><span class="sub-lbl">Meal request:</span> ' . $mealPref . '</div>'
+            : '';
+
+        // More than one traveller: each gets a row with their own ticket number,
+        // seat and meal, and the header names the party instead of one person.
+        $travellers = (array) ($t['travellers'] ?? []);
+        $travellersHtml = '';
+        $paxHeaderHtml = '<div><span>PASSENGER:</span> <span class="bold">' . $paxFullName . ' (' . $paxType . ')</span></div>';
+        $ticketHeaderHtml = '<div><span>TICKET NUMBER:</span> <span class="bold">' . $ticketNumber . '</span></div>';
+        if (count($travellers) > 1) {
+            $mealColumn = $show('baggage_meal');
+            $rows = '';
+            foreach (array_values($travellers) as $i => $row) {
+                $rows .= '<tr><td>' . ($i + 1) . '</td><td class="bold">' . $row['name'] . '</td><td>' . $row['type'] . '</td><td class="bold">'
+                    . $row['ticket_number'] . '</td><td>' . $row['seat'] . '</td>' . ($mealColumn ? '<td>' . $row['meal'] . '</td>' : '') . '</tr>';
+            }
+            $travellersHtml = '<table class="pax-table"><thead><tr><th style="width:5%;">#</th><th>Passenger</th><th>Type</th><th>Ticket number</th><th>Seat</th>'
+                . ($mealColumn ? '<th>Meal</th>' : '') . '</tr></thead><tbody>' . $rows . '</tbody></table>';
+            $paxHeaderHtml = '<div><span>PASSENGERS:</span> <span class="bold">' . count($travellers) . ' travellers (listed below)</span></div>';
+            $ticketHeaderHtml = '';
+            $seatNum = 'See travellers below';
+            $mealLineHtml = '';
+        }
+        // A switched-off section sits inside <template>, which browsers never render or print.
+        $off = [];
+        foreach (['payment', 'fare', 'dangerous_goods', 'travel_notes'] as $section) {
+            $off[$section] = $show($section) ? ['', ''] : ['<template>', '</template>'];
+        }
+        $off['agency'] = $agencyShown ? ['', ''] : ['<template>', '</template>'];
+        $off['finance'] = ($show('payment') || $show('fare')) ? ['', ''] : ['<template>', '</template>'];
+        $manageBookingHtml = $agencyShown && $t['manage_url'] !== ''
             ? '<p>View or download this ticket any time under My Bookings at <a href="' . $t['manage_url'] . '" target="_blank">' . $t['manage_label'] . '</a>.</p>'
             : '';
 
@@ -136,9 +216,11 @@ class FlightEticketPdfService
     <meta charset="UTF-8">
     <title>ELECTRONIC TICKET ITINERARY / RECEIPT - {$pnr}</title>
     <style>
+        /* The sheet margin applies on every printed page, so content that runs
+           onto a new page starts below the edge like the first one. */
         @page {
             size: A4;
-            margin: 0;
+            margin: 12mm 0;
         }
         * {
             box-sizing: border-box;
@@ -154,19 +236,32 @@ class FlightEticketPdfService
             font-size: 11px;
             line-height: 1.4;
         }
+        /* Fits the A4 sheet in the PDF and shrinks to a narrower preview
+           window instead of running off its right edge. The two parts flow:
+           the travel notes follow straight on when they fit on the first page
+           and move to a new page only when they don't, so switching sections
+           off or on never leaves a half-empty page. */
         .page {
-            width: 210mm;
-            min-height: 297mm;
-            padding: 14mm 16mm;
+            width: 100%;
+            max-width: 210mm;
+            padding: 0 16mm;
+            overflow-wrap: break-word;
             margin: 0 auto;
             background: #ffffff;
             position: relative;
-            page-break-after: always;
-            break-after: page;
         }
         .page-2 {
-            page-break-after: avoid;
-            break-after: avoid;
+            margin-top: 8mm;
+            break-inside: avoid;
+            page-break-inside: avoid;
+        }
+        @media screen {
+            .page:first-child {
+                padding-top: 14mm;
+            }
+            .page:last-of-type {
+                padding-bottom: 14mm;
+            }
         }
         .header-top {
             display: flex;
@@ -310,6 +405,25 @@ class FlightEticketPdfService
             font-size: 8.5px;
             color: #64748b;
             margin: 4px 0 12px;
+        }
+        .pax-table {
+            width: 100%;
+            border-collapse: collapse;
+            border: 1px solid #cbd5e1;
+            margin-bottom: 12px;
+            break-inside: avoid;
+        }
+        .pax-table th {
+            background-color: #f1f5f9 !important;
+            text-align: left;
+            padding: 6px 10px;
+            font-size: 10.5px;
+            border-bottom: 1px solid #cbd5e1;
+        }
+        .pax-table td {
+            padding: 5px 10px;
+            font-size: 10.5px;
+            border-bottom: 1px solid #e2e8f0;
         }
         .finance-grid {
             display: grid;
@@ -491,13 +605,15 @@ class FlightEticketPdfService
         <!-- Passenger & Meta Info -->
         <div class="meta-grid">
             <div class="meta-col">
-                <div><span>PASSENGER:</span> <span class="bold">{$paxFullName} ({$paxType})</span></div>
+                {$paxHeaderHtml}
                 <div><span>PNR / AIRLINE REF:</span> <span class="bold">{$pnr}</span></div>
-                <div><span>TICKET NUMBER:</span> <span class="bold">{$ticketNumber}</span></div>
+                {$ticketHeaderHtml}
             </div>
             <div class="meta-col right">
+                {$off['agency'][0]}
                 <div><span>Issuing office:</span></div>
                 <div><span class="bold">{$agencyNameUpper}</span></div>
+                {$off['agency'][1]}
                 <div style="margin-top: 3px;"><span>Date of issue:</span> <span class="bold">{$issueDate}</span></div>
             </div>
         </div>
@@ -554,12 +670,12 @@ class FlightEticketPdfService
                         <div class="sub-grid">
                             <div>
                                 <div><span class="sub-lbl">Class:</span> {$cabin}</div>
-                                <div><span class="sub-lbl">Baggage:</span> {$baggageText}</div>
+                                {$baggageLineHtml}
                                 {$fareBasisHtml}
                             </div>
                             <div>
                                 <div><span class="sub-lbl">Operated by:</span> {$airlineName}</div>
-                                <div><span class="sub-lbl">Issued by:</span> {$agencyNameUpper}</div>
+                                {$off['agency'][0]}<div><span class="sub-lbl">Issued by:</span> {$agencyNameUpper}</div>{$off['agency'][1]}
                             </div>
                             <div>
                                 <div><span class="sub-lbl">Booking status:</span> {$bookingStatus}</div>
@@ -567,9 +683,7 @@ class FlightEticketPdfService
                                 {$flightDurationHtml}
                             </div>
                         </div>
-                        <div class="ssr-line">
-                            <span class="sub-lbl">Meal request:</span> {$mealPref}
-                        </div>
+                        {$mealLineHtml}
                     </td>
                 </tr>
             </tbody>
@@ -577,9 +691,12 @@ class FlightEticketPdfService
         <div class="table-footnotes">
             Seats are allocated at check-in unless a seat number is shown above. Baggage allowance is as per the fare rules of this booking.
         </div>
+        {$travellersHtml}
 
         <!-- Payment & Fare Breakdown -->
+        {$off['finance'][0]}
         <div class="finance-grid">
+            {$off['payment'][0]}
             <div>
                 <div class="finance-h4">PAYMENT DETAILS</div>
                 <div class="finance-row">
@@ -591,6 +708,8 @@ class FlightEticketPdfService
                     <span>{$bookingRef}</span>
                 </div>
             </div>
+            {$off['payment'][1]}
+            {$off['fare'][0]}
             <div>
                 <div class="finance-h4">FARE DETAILS</div>
                 <div class="finance-row">
@@ -606,9 +725,12 @@ class FlightEticketPdfService
                     <span>{$currency} {$totalAmount}</span>
                 </div>
             </div>
+            {$off['fare'][1]}
         </div>
+        {$off['finance'][1]}
 
         <!-- Dangerous Goods Advisory -->
+        {$off['dangerous_goods'][0]}
         <div class="hazard-box">
             <div class="hazard-p">
                 <strong>DANGEROUS GOODS PROHIBITION:</strong> The carriage of certain hazardous materials, such as aerosols, fireworks, flammable liquids, and toxic items aboard the aircraft is forbidden by international civil aviation regulations.
@@ -664,9 +786,11 @@ class FlightEticketPdfService
                 </div>
             </div>
         </div>
+        {$off['dangerous_goods'][1]}
     </div>
 
     <!-- ================= PAGE 2 ================= -->
+    {$off['travel_notes'][0]}
     <div class="page page-2">
         <!-- Top Page 2 Header -->
         <div class="header-top">
@@ -675,7 +799,7 @@ class FlightEticketPdfService
             </div>
             <div class="alliance-header">
                 <div class="alliance-title">TRAVEL REGULATIONS & NOTES</div>
-                <div class="alliance-sub">PNR: {$pnr} &bull; PAGE 2 OF 2</div>
+                <div class="alliance-sub">PNR: {$pnr}</div>
             </div>
         </div>
 
@@ -687,13 +811,14 @@ class FlightEticketPdfService
             <div class="configured-advisory">{$advisoryHtml}</div>
 
             <div class="wish-text">
-                Thank you for choosing {$agencyName}. We wish you a safe and pleasant flight!
+                {$wishText}
             </div>
 
             <div class="sys-disclaimer">
                 THIS IS A COMPUTER-GENERATED ELECTRONIC TICKET RECEIPT. NO PHYSICAL SIGNATURE IS REQUIRED.
             </div>
 
+            {$off['agency'][0]}
             <div class="alliance-bottom-banner">
                 <div class="banner-slogan" style="color: #0369a1;">
                     {$agencyNameUpper}<br><span style="font-size: 10px; color: #64748b; font-weight: normal;">Issued by {$agencyName}</span>
@@ -702,8 +827,10 @@ class FlightEticketPdfService
                     {$agencyContactHtml}
                 </div>
             </div>
+            {$off['agency'][1]}
         </div>
     </div>
+    {$off['travel_notes'][1]}
 </body>
 </html>
 HTML;
@@ -716,9 +843,12 @@ HTML;
      * unknown it is labelled as such ("Not assigned", "Not yet issued", "—")
      * instead of being filled with a sample value.
      *
-     * @return array<string, string>
+     * Every value is a string except 'travellers': one row per passenger
+     * (name, type, ticket_number, seat, meal).
+     *
+     * @return array<string, mixed>
      */
-    public function ticketData(FlightBooking $booking): array
+    public function ticketData(FlightBooking $booking, bool $asAgent = false): array
     {
         $booking->loadMissing(['passengers.ticket', 'tickets', 'flightFare.fareFamily', 'flightInventory.airline', 'flightInventory.originAirport', 'flightInventory.destinationAirport']);
 
@@ -810,6 +940,24 @@ HTML;
         $seat = $first($pax?->ticket?->seat_number, $pax?->seat_preference);
         $meal = $first($pax?->meal_preference);
 
+        // Every traveller on the booking, each with their own ticket number,
+        // seat and meal (one ticket covers the whole party).
+        $travellers = $booking->passengers->values()->map(function ($passenger, int $index) use ($booking, $first, $upper) {
+            $type = $passenger->passenger_type;
+            $type = $upper(is_object($type) && property_exists($type, 'value') ? $type->value : $type);
+            $number = $first($passenger->ticket?->ticket_number, $booking->tickets->get($index)?->ticket_number);
+            $seat = $first($passenger->ticket?->seat_number, $passenger->seat_preference);
+            $meal = $first($passenger->meal_preference);
+
+            return [
+                'name' => $upper($first($passenger->full_name, trim(($passenger->first_name ?? '') . ' ' . ($passenger->last_name ?? '')))) ?: '—',
+                'type' => $type ?: 'ADULT',
+                'ticket_number' => $number !== '' ? str_replace('-', ' ', $number) : 'Pending',
+                'seat' => $seat !== '' ? $upper($seat) : 'At check-in',
+                'meal' => $meal !== '' ? $upper($meal) : 'None requested',
+            ];
+        })->all();
+
         // Baggage: the booked fare family's allowance, then the fare, then the snapshot.
         $familyBaggage = (array) ($booking->flightFare?->fareFamily?->baggage_allowance ?? []);
         $fareBaggage = (array) ($booking->flightFare?->baggage ?? []);
@@ -849,7 +997,7 @@ HTML;
         $bookingStatus = str_replace('_', ' ', $upper($statusValue($booking->booking_status)));
         $paymentStatus = $upper($statusValue($booking->payment_status));
 
-        $agency = $this->agencyDetails($booking);
+        $agency = $this->agencyDetails($booking, $asAgent);
 
         return [
             'pnr' => $first($booking->pnr, $booking->supplier_pnr, $itinerary['pnr'] ?? null, $itinerary['pnr_number'] ?? null) ?: 'Pending',
@@ -875,6 +1023,7 @@ HTML;
             'dep_date' => $fmtDate($depTs),
             'arr_date' => $fmtDate($arrTs),
             'duration' => $duration ?: $dash,
+            'travellers' => $travellers,
             'passenger_name' => $upper($first($pax?->full_name, $booking->contact_name)) ?: $dash,
             'passenger_type' => $paxType ?: 'ADULT',
             'ticket_number' => $ticketNumber !== '' ? str_replace('-', ' ', $ticketNumber) : 'Pending',
@@ -928,8 +1077,21 @@ HTML;
      *
      * @return array{name: string, email: string, phone: string, manage_url: string, manage_label: string}
      */
-    private function agencyDetails(FlightBooking $booking): array
+    private function agencyDetails(FlightBooking $booking, bool $asAgent = false): array
     {
+        $agent = $this->bookingAgent($booking);
+        if ($asAgent && $agent !== null) {
+            $name = trim((string) ($agent->agency_name ?: $agent->name));
+
+            return [
+                'name' => $name !== '' ? $name : 'Travel agent',
+                'email' => trim((string) ($agent->email ?? '')),
+                'phone' => trim((string) ($agent->phone ?? '')),
+                'manage_url' => '',
+                'manage_label' => '',
+            ];
+        }
+
         $tenant = $booking->tenant_id
             ? Tenant::query()->withoutGlobalScopes()->find($booking->tenant_id, ['id', 'name', 'domain', 'contact_email', 'contact_phone'])
             : null;
@@ -945,13 +1107,32 @@ HTML;
         $domain = trim((string) ($tenant?->domain ?? ''));
         $domain = preg_replace('#^https?://#i', '', rtrim($domain, '/')) ?? '';
 
+        // A B2B agent's traveller has no account on the agency's site, so their
+        // ticket never points them to its My Bookings page.
+        $linkToSite = $domain !== '' && $agent === null;
+
         return [
             'name' => $name,
             'email' => trim((string) ($tenant?->contact_email ?? '')),
             'phone' => trim((string) ($tenant?->contact_phone ?? '')),
-            'manage_url' => $domain !== '' ? (request()?->isSecure() ? 'https' : 'http') . '://' . $domain . '/customer/bookings' : '',
-            'manage_label' => $domain,
+            'manage_url' => $linkToSite ? (request()?->isSecure() ? 'https' : 'http') . '://' . $domain . '/customer/bookings' : '',
+            'manage_label' => $linkToSite ? $domain : '',
         ];
+    }
+
+    /** The B2B agent who made the booking, or null for the agency's own customers. */
+    private function bookingAgent(FlightBooking $booking): ?FlightAgent
+    {
+        $agentId = (int) data_get($booking->meta, 'agent_id', 0);
+        if ($agentId < 1) {
+            return null;
+        }
+
+        try {
+            return FlightAgent::query()->withoutGlobalScopes()->find($agentId, ['id', 'name', 'agency_name', 'email', 'phone']);
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     /** The tenant's App Name setting as plain text ('' when unset). */
@@ -990,21 +1171,29 @@ HTML;
     /**
      * Pure PHP standard PDF-1.4 generator fallback.
      */
-    public function generatePurePdf(FlightBooking $booking): string
+    public function generatePurePdf(FlightBooking $booking, array $hide = []): string
     {
+        $hide = $this->hideableSections($hide);
         // Same booking data as the HTML ticket; nothing invented.
-        $d = array_map(fn ($value) => is_string($value) ? $this->pdfEscape($value) : $value, $this->ticketData($booking));
+        $asAgent = in_array(self::ISSUE_AS_AGENT, $hide, true) && $this->bookingAgent($booking) !== null;
+        $d = array_map(fn ($value) => is_string($value) ? $this->pdfEscape($value) : $value, $this->ticketData($booking, $asAgent));
         $agency = mb_strtoupper($d['agency_name']);
-        $lines = [
-            [16, "{$agency} - ELECTRONIC TICKET ITINERARY / RECEIPT"],
+        $travellerLines = [];
+        foreach (array_values((array) ($d['travellers'] ?? [])) as $i => $row) {
+            $row = array_map(fn ($cell) => $this->pdfEscape((string) $cell), (array) $row);
+            $travellerLines[] = [10, ($i + 1) . ". {$row['name']} ({$row['type']})   |   Ticket: {$row['ticket_number']}   |   Seat: {$row['seat']}"];
+        }
+        $lines = array_values(array_filter([
+            [16, in_array('agency_contact', $hide, true) ? 'ELECTRONIC TICKET ITINERARY / RECEIPT' : "{$agency} - ELECTRONIC TICKET ITINERARY / RECEIPT"],
             [11, "PNR: {$d['pnr']}   |   Reference: {$d['booking_reference']}"],
             [11, "Flight: {$d['flight_number']} {$d['airline_name']}   |   {$d['origin_city']} ({$d['origin_code']}) to {$d['dest_city']} ({$d['dest_code']})"],
             [11, "Departs: {$d['dep_date']} {$d['dep_time']}   |   Arrives: {$d['arr_date']} {$d['arr_time']}"],
-            [11, "Passenger: {$d['passenger_name']}   |   Ticket: {$d['ticket_number']}   |   Seat: {$d['seat']}"],
-            [11, "Baggage: {$d['baggage']}   |   Class: {$d['cabin']}"],
-            [11, "Total: {$d['currency']} {$d['total_amount']}   |   Status: {$d['booking_status']}"],
-            [8, 'Carriage of hazardous materials aboard aircraft is forbidden by civil aviation regulations.'],
-        ];
+            count($travellerLines) > 1 ? [11, 'Passengers: ' . count($travellerLines)] : [11, "Passenger: {$d['passenger_name']}   |   Ticket: {$d['ticket_number']}   |   Seat: {$d['seat']}"],
+            ...(count($travellerLines) > 1 ? $travellerLines : []),
+            in_array('baggage_meal', $hide, true) ? [11, "Class: {$d['cabin']}"] : [11, "Baggage: {$d['baggage']}   |   Class: {$d['cabin']}"],
+            in_array('fare', $hide, true) ? [11, "Status: {$d['booking_status']}"] : [11, "Total: {$d['currency']} {$d['total_amount']}   |   Status: {$d['booking_status']}"],
+            in_array('dangerous_goods', $hide, true) ? null : [8, 'Carriage of hazardous materials aboard aircraft is forbidden by civil aviation regulations.'],
+        ]));
         $textStream1 = '';
         $y = 800;
         foreach ($lines as [$size, $text]) {
@@ -1028,7 +1217,10 @@ HTML;
 
         $objects = [
             1 => '<</Type /Catalog /Pages 2 0 R>>',
-            2 => '<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2>>',
+            // Without the notes page, page 2 is left out of the page tree.
+            2 => in_array('travel_notes', $hide, true)
+                ? '<</Type /Pages /Kids [3 0 R] /Count 1>>'
+                : '<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2>>',
             3 => '<</Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R /Resources <</Font <</F1 7 0 R>>>>>>',
             4 => '<</Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 6 0 R /Resources <</Font <</F1 7 0 R>>>>>>',
             5 => '<< /Length ' . strlen($textStream1) . " >>\nstream\n{$textStream1}endstream",
@@ -1050,6 +1242,69 @@ HTML;
         $pdf .= "trailer <</Size 8 /Root 1 0 R>>\nstartxref\n{$xrefOffset}\n%%EOF\n";
 
         return $pdf;
+    }
+
+    /**
+     * The browser used to print tickets: the configured path, else the first
+     * Chrome / Chromium / Edge found in the usual Windows and Linux places.
+     * Null when none is installed (the plain PDF is used instead).
+     */
+    public function pdfBrowserPath(): ?string
+    {
+        $configured = trim((string) config('flight.pdf_browser_path', ''));
+        $candidates = array_filter([
+            $configured,
+            'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+            'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+            'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+            '/usr/bin/google-chrome',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/snap/bin/chromium',
+            '/usr/bin/microsoft-edge',
+            '/opt/google/chrome/chrome',
+        ]);
+
+        foreach ($candidates as $path) {
+            if (@is_file($path)) {
+                return $path;
+            }
+        }
+
+        return null;
+    }
+
+    /** Delete a temporary folder made for one PDF, with everything in it. */
+    private function removeDirectory(string $dir): void
+    {
+        if (! is_dir($dir)) {
+            return;
+        }
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \FilesystemIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($items as $item) {
+            $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+        }
+        @rmdir($dir);
+    }
+
+    /**
+     * The known section names from $hide (anything else is ignored), unique and sorted.
+     *
+     * @param  array<int, mixed>  $hide
+     * @return list<string>
+     */
+    public function hideableSections(array $hide): array
+    {
+        $allowed = [...self::HIDEABLE_SECTIONS, self::ISSUE_AS_AGENT];
+        $sections = array_values(array_unique(array_intersect($allowed, array_map(fn ($value) => is_scalar($value) ? strtolower(trim((string) $value)) : '', $hide))));
+        sort($sections);
+
+        return $sections;
     }
 
     protected function storePdfIfConfigured(FlightBooking $booking, string $pdfBinary): void
@@ -1075,7 +1330,10 @@ HTML;
             self::DEFAULT_TICKET_ADVISORY
         ));
 
-        return array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', $text) ?: []), fn ($line) => $line !== ''));
+        $lines = array_values(array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', $text) ?: []), fn ($line) => $line !== ''));
+
+        // The agency types this text; "1 hours" / "1 minutes" read as typos on a ticket.
+        return array_map(fn (string $line): string => preg_replace('/(?<![\d.,])\b1 (hour|minute|day)s\b/i', '1 $1', $line) ?? $line, $lines);
     }
 
     private function pdfEscape(string $text): string

@@ -259,6 +259,7 @@ class FlightB2BController extends Controller
                 'status'          => $agent->status->value,
                 'is_operational'  => $agent->isOperational(),
                 'commission_rate' => (float) $agent->commission_rate,
+                'ticket_hidden_sections' => app(\Modules\Flight\Services\Ticketing\FlightEticketPdfService::class)->hideableSections((array) ($agent->ticket_hidden_sections ?? [])),
                 'distributor'     => $distributor ? [
                     'id'   => $distributor->id,
                     'name' => $distributor->name,
@@ -444,6 +445,11 @@ class FlightB2BController extends Controller
             'bookings_summary'   => $bookingsSummary,
             'financial_summary'  => $financialSummary,
             'permissions'        => $permissions,
+            // How far ahead flights must be booked, so the search can offer the
+            // first bookable date instead of one the server will refuse.
+            'booking_window'     => [
+                'minimum_advance_booking_days' => max(0, (int) data_get($tenant->settings, 'flight_booking.minimum_advance_booking_days', 0)),
+            ],
         ]);
     }
 
@@ -581,6 +587,12 @@ class FlightB2BController extends Controller
                     'full_name'       => $p->full_name,
                     'passenger_type'  => $p->passenger_type->value,
                     'seat_number'     => $p->seat_preference ?? 'Standard',
+                    'date_of_birth'   => $p->date_of_birth?->toDateString(),
+                    'gender'          => $p->gender,
+                    'nationality'     => $p->nationality,
+                    // Last 4 characters only: enough to tell passports apart on screen.
+                    'passport_last4'  => $p->passport_number ? substr((string) $p->passport_number, -4) : null,
+                    'ticket_number'   => $b->tickets->firstWhere('flight_booking_passenger_id', $p->id)?->ticket_number,
                 ]),
             ];
 
@@ -1031,6 +1043,19 @@ class FlightB2BController extends Controller
             $isCredit = (int) $txn->credit_wallet_id === (int) $wallet->id;
             $type = is_object($txn->type) ? $txn->type->value : (string) $txn->type;
             $reference = (string) $txn->reference;
+            // The booking this movement belongs to, in the form the agent knows
+            // (BKNG-…), rather than ledger keys like COMM-BKNG-… or REF-WLT-….
+            $booking = (string) (data_get($txn->metadata, 'booking_reference')
+                ?: (preg_match('/(BKNG-[A-Z0-9]+)/i', $reference, $match) ? strtoupper($match[1]) : ''));
+            $description = (string) $txn->description;
+            // Notes the system wrote get plain wording; anything the agency typed stays.
+            $note = match (true) {
+                $booking !== '' && str_starts_with($reference, 'COMM-REV-') => "Booking {$booking} was cancelled",
+                $booking !== '' && $type === 'COMMISSION'                   => "Commission on booking {$booking}, added to your wallet straight away",
+                $booking !== '' && $type === 'BOOKING_DEDUCTION'            => "Paid for booking {$booking}",
+                $booking !== '' && $type === 'REFUND'                       => "Refund for cancelled booking {$booking}",
+                default                                                     => $description,
+            };
 
             return [
                 'id'             => $txn->id,
@@ -1047,8 +1072,9 @@ class FlightB2BController extends Controller
                     $type === 'TRANSFER'                     => 'Transfer',
                     default                                  => $isCredit ? 'Credit' : 'Debit',
                 },
-                'reference'      => $reference,
-                'description'    => $txn->description,
+                'reference'      => $booking !== '' ? $booking : $reference,
+                'ledger_reference' => $reference,
+                'description'    => $note,
                 'direction'      => $isCredit ? 'CREDIT' : 'DEBIT',
                 'amount'         => round((float) $txn->amount, 2),
                 'balance_before' => round((float) ($isCredit ? $txn->credit_opening_balance : $txn->debit_opening_balance), 2),
@@ -1202,6 +1228,36 @@ class FlightB2BController extends Controller
      * commission that is taken back.
      * GET /api/v1/flight/b2b/bookings/{identifier}/cancellation-quote
      */
+    /**
+     * Save which e-ticket sections the signed-in agent leaves off their tickets.
+     * Used by their preview and download and by the ticket emailed to the traveller.
+     * PUT /api/v1/flight/b2b/ticket-preferences  { hidden_sections: ["fare", "logo"] }
+     */
+    public function b2bTicketPreferences(Request $request): JsonResponse
+    {
+        $tenant = $this->resolveTenant($request);
+        if (! $tenant) {
+            return ApiResponse::errors(null, 'Tenant context required.', 400);
+        }
+
+        $actor = $this->resolveB2BActor($request, $tenant);
+        if ($actor['role'] !== 'AGENT' || ! $actor['agent']) {
+            return ApiResponse::errors(null, 'Only a B2B agent can choose what their e-tickets show.', 403);
+        }
+
+        $pdfService = app(\Modules\Flight\Services\Ticketing\FlightEticketPdfService::class);
+        $validated = $request->validate([
+            'hidden_sections'   => 'present|array',
+            'hidden_sections.*' => ['string', \Illuminate\Validation\Rule::in([...$pdfService::HIDEABLE_SECTIONS, $pdfService::ISSUE_AS_AGENT])],
+        ]);
+
+        $agent = $actor['agent'];
+        $agent->ticket_hidden_sections = $pdfService->hideableSections($validated['hidden_sections']);
+        $agent->save();
+
+        return ApiResponse::success(['hidden_sections' => $agent->ticket_hidden_sections], 'Ticket preferences saved.');
+    }
+
     public function b2bCancellationQuote(Request $request, string $identifier): JsonResponse
     {
         $found = $this->ownBookingForCancellation($request, $identifier);

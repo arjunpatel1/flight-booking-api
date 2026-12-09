@@ -5,8 +5,12 @@ namespace Modules\Flight\Http\Controllers\Api\V1;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
+use Modules\Saas\Models\Tenant;
 use Modules\Core\Http\Controllers\Controller;
+use Modules\Flight\Services\Notification\FlightAlertRecipients;
 use Modules\Flight\Models\FlightAgent;
 use Modules\Flight\Models\FlightB2BWallet;
 use Modules\Flight\Services\Wallet\FlightWalletLedgerService;
@@ -27,7 +31,72 @@ class FlightWalletTopUpController extends Controller
     public function options(Request $request): JsonResponse
     {
         $agent = $this->agent($request);
-        return ApiResponse::success(['gateway' => $this->payments->preferredOnlineGateway((int) $agent->tenant_id)]);
+        $tenant = Tenant::query()->withoutGlobalScopes()->find($agent->tenant_id, ['id', 'settings', 'contact_email', 'contact_phone']);
+        $offline = FlightBookingSettingsController::offlinePaymentDetails($tenant);
+
+        return ApiResponse::success([
+            'gateway' => $this->payments->preferredOnlineGateway((int) $agent->tenant_id),
+            // Bank transfer / UPI to the agency, then "I've paid" so it credits the wallet.
+            'offline' => [
+                ...$offline,
+                'available' => $offline['account_number'] !== '' || $offline['upi_id'] !== '',
+                'agency_email' => trim((string) ($tenant?->contact_email ?? '')),
+                'agency_phone' => trim((string) ($tenant?->contact_phone ?? '')),
+            ],
+        ]);
+    }
+
+    /**
+     * The agent paid the agency by bank transfer or UPI: email the agency the
+     * amount and payment reference so it can check and credit the wallet. The
+     * wallet itself is only credited by the agency (Add money on B2B Agents).
+     */
+    public function offlineNotice(Request $request): JsonResponse
+    {
+        $agent = $this->agent($request);
+        $data = $request->validate([
+            'amount' => ['required', 'numeric', 'min:1', 'max:10000000'],
+            'reference' => ['required', 'string', 'max:60'],
+            'paid_on' => ['required', 'date', 'before_or_equal:today'],
+            'method' => ['required', 'in:bank_transfer,upi'],
+            'note' => ['nullable', 'string', 'max:300'],
+        ], [
+            'reference.required' => 'Enter the UTR / transaction reference from your bank or UPI app.',
+        ]);
+
+        // The agency only: never another agent (or this one) via a shared alert list.
+        $emails = FlightAlertRecipients::agency((int) $agent->tenant_id);
+        abort_if($emails === [], 422, 'Your agency has no email address to send this to. Please call them instead.');
+
+        $amount = number_format((float) $data['amount'], 2);
+        $agency = $agent->agency_name ?: $agent->name;
+        $body = implode("\n", array_filter([
+            "{$agency} ({$agent->code}) says they paid INR {$amount} into your account to add to their B2B wallet.",
+            '',
+            'Method: ' . ($data['method'] === 'upi' ? 'UPI' : 'Bank transfer'),
+            "Reference (UTR): {$data['reference']}",
+            'Paid on: ' . \Illuminate\Support\Carbon::parse($data['paid_on'])->format('d M Y'),
+            filled($data['note'] ?? null) ? "Note: {$data['note']}" : null,
+            trim("Agent contact: {$agent->email} {$agent->phone}"),
+            '',
+            'Check that the money has arrived, then credit it from B2B Agents → Add money.',
+        ], fn ($line) => $line !== null));
+
+        try {
+            Mail::raw($body, function ($message) use ($emails, $agency, $amount, $agent) {
+                $message->to($emails)->subject("Wallet top-up paid: INR {$amount} from {$agency}");
+                if (filter_var($agent->email, FILTER_VALIDATE_EMAIL)) {
+                    $message->replyTo($agent->email, $agency);
+                }
+            });
+        } catch (\Throwable $e) {
+            Log::warning('B2B offline top-up notice could not be emailed', ['agent' => $agent->id, 'error' => $e->getMessage()]);
+            abort(502, 'The notice could not be sent. Please call or email your agency with the payment reference.');
+        }
+
+        Log::info('B2B offline top-up notice sent', ['agent' => $agent->id, 'amount' => $data['amount'], 'reference' => $data['reference']]);
+
+        return ApiResponse::success(['sent_to' => count($emails)], 'Sent. The agency will add the money once it reaches their account.');
     }
 
     public function start(Request $request): JsonResponse

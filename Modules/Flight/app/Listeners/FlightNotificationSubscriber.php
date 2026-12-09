@@ -22,8 +22,8 @@ use Modules\Flight\Events\FlightTicketIssued;
 use Modules\Flight\Events\FlightWalletDebited;
 use Modules\Flight\Events\FlightWalletRefunded;
 use Modules\Flight\Models\FlightBooking;
+use Modules\Flight\Services\Notification\FlightAlertRecipients;
 use Modules\Flight\Services\Notification\FlightNotificationService;
-use Modules\User\Models\User;
 use Throwable;
 
 class FlightNotificationSubscriber
@@ -113,12 +113,31 @@ class FlightNotificationSubscriber
                 'passenger_count' => max(1, (int) $booking->pax_count_adult + (int) $booking->pax_count_child + (int) $booking->pax_count_infant),
                 'status'          => $booking->booking_status?->label() ?? '',
             ]);
+            // A B2B booking: the agency sees which agent made it.
+            $agent = FlightAlertRecipients::bookingAgent($booking);
+            if ($agent) {
+                $payload['agent_name'] = $agent['name'];
+            }
 
-            foreach ($this->ownerAlertEmails($booking) as $email) {
+            $agencyEmails = $this->ownerAlertEmails($booking);
+            foreach ($agencyEmails as $email) {
                 $this->notificationService->dispatchNotification(
                     event:      FlightNotificationEvent::OWNER_BOOKING_ALERT,
                     recipients: ['email' => $email],
                     template:   'owner_booking_alert',
+                    data:       $payload,
+                    booking:    $booking,
+                    channels:   ['email']
+                );
+            }
+
+            // The agent who made it: their own booking only (the customer's
+            // confirmation goes to the contact on the booking, not to them).
+            if ($agent && $agent['email'] && ! in_array($agent['email'], $agencyEmails, true)) {
+                $this->notificationService->dispatchNotification(
+                    event:      FlightNotificationEvent::AGENT_BOOKING_ALERT,
+                    recipients: ['email' => $agent['email']],
+                    template:   'agent_booking_alert',
                     data:       $payload,
                     booking:    $booking,
                     channels:   ['email']
@@ -217,27 +236,14 @@ class FlightNotificationSubscriber
     }
 
     /**
-     * Owner addresses from Booking Settings ("booking alert emails"); when none
-     * are set, the tenant's staff accounts.
+     * The agency's own addresses ("booking alert emails", else its contact
+     * email, else its staff), never a B2B agent's: see FlightAlertRecipients.
      *
      * @return string[]
      */
     protected function ownerAlertEmails(FlightBooking $booking): array
     {
-        $tenant = $booking->tenant_id
-            ? \Modules\Saas\Models\Tenant::query()->withoutGlobalScopes()->find($booking->tenant_id)
-            : null;
-        $configured = (array) data_get($tenant?->settings, 'flight_booking.booking_alert_emails', []);
-        $emails = match (true) {
-            $configured !== [] => $configured,
-            $tenant !== null => User::query()->where('tenant_id', $tenant->id)->whereNotNull('email')->limit(10)->pluck('email')->all(),
-            default => [],
-        };
-
-        return array_values(array_unique(array_filter(
-            array_map(fn ($email) => strtolower(trim((string) $email)), $emails),
-            fn (string $email) => filter_var($email, FILTER_VALIDATE_EMAIL) !== false,
-        )));
+        return FlightAlertRecipients::agency($booking->tenant_id ? (int) $booking->tenant_id : null);
     }
 
     public function handlePaymentFailed(FlightPaymentFailed $event): void
@@ -311,6 +317,23 @@ class FlightNotificationSubscriber
                 booking:    $booking,
                 channels:   ['email', 'sms', 'whatsapp']
             );
+
+            // A B2B booking: the agent who made it hears too (their traveller's
+            // contact is on the booking, not theirs), with the same e-ticket.
+            $agentEmail = (string) (FlightAlertRecipients::bookingAgent($booking)['email'] ?? '');
+            if ($agentEmail !== '' && strcasecmp($agentEmail, (string) $booking->contact_email) !== 0) {
+                $this->notificationService->dispatchNotification(
+                    event:      FlightNotificationEvent::TICKET_ISSUED,
+                    recipients: ['email' => $agentEmail],
+                    template:   'ticket_issued',
+                    data:       array_merge($this->extractBookingPayload($booking), [
+                        'ticket_number'     => $firstTicket?->ticket_number ?? 'N/A',
+                        'eticket_reference' => $firstTicket?->e_ticket_number ?? 'N/A',
+                    ]),
+                    booking:    $booking,
+                    channels:   ['email']
+                );
+            }
         } catch (Throwable $e) {
             Log::warning('Subscriber error on ticket issued notification', ['error' => $e->getMessage()]);
         }
@@ -342,7 +365,8 @@ class FlightNotificationSubscriber
             $meta = $hold->meta ?? [];
             $this->notificationService->dispatchNotification(
                 event:      FlightNotificationEvent::HOLD_CREATED,
-                recipients: ['email' => $meta['contact_email'] ?? 'guest@nexdine.com', 'phone' => $meta['contact_phone'] ?? '9999999999'],
+                // No contact on the hold (e.g. an agent's seat lock): nothing is sent.
+                recipients: ['email' => $meta['contact_email'] ?? null, 'phone' => $meta['contact_phone'] ?? null],
                 template:   'hold_created',
                 data:       [
                     'booking_reference' => $hold->reference ?? $hold->hold_id,
@@ -368,7 +392,8 @@ class FlightNotificationSubscriber
             $meta = $hold->meta ?? [];
             $this->notificationService->dispatchNotification(
                 event:      FlightNotificationEvent::HOLD_EXPIRED,
-                recipients: ['email' => $meta['contact_email'] ?? 'guest@nexdine.com', 'phone' => $meta['contact_phone'] ?? '9999999999'],
+                // No contact on the hold (e.g. an agent's seat lock): nothing is sent.
+                recipients: ['email' => $meta['contact_email'] ?? null, 'phone' => $meta['contact_phone'] ?? null],
                 template:   'hold_expiry',
                 data:       [
                     'booking_reference' => $hold->reference ?? $hold->hold_id,
@@ -491,38 +516,14 @@ class FlightNotificationSubscriber
         try {
             $txn = $event->transaction;
             $wallet = $event->wallet;
-            $ownerEmail = null;
-            $ownerPhone = null;
-            if ($wallet->owner_id) {
-                // Check if owner is an Agent
-                $agent = DB::table('flight_agents')->where('id', $wallet->owner_id)->orWhere('user_id', $wallet->owner_id)->first();
-                if ($agent) {
-                    $ownerEmail = $agent->email ?? null;
-                    $ownerPhone = $agent->phone ?? null;
-                }
-                // Check if owner is a Distributor
-                if (! $ownerEmail) {
-                    $dist = DB::table('flight_distributors')->where('id', $wallet->owner_id)->orWhere('user_id', $wallet->owner_id)->first();
-                    if ($dist) {
-                        $ownerEmail = $dist->email ?? null;
-                        $ownerPhone = $dist->phone ?? null;
-                    }
-                }
-                // Check direct User
-                if (! $ownerEmail) {
-                    $user = DB::table('users')->where('id', $wallet->owner_id)->first();
-                    if ($user) {
-                        $ownerEmail = $user->email ?? null;
-                        $ownerPhone = $user->phone ?? null;
-                    }
-                }
+            $recipients = $this->walletOwnerContact($wallet);
+            if ($recipients === null) {
+                return;
             }
-            $recipientEmail = $ownerEmail ?? ($wallet->contact_email ?? 'partner@nexdine.com');
-            $recipientPhone = $ownerPhone ?? ($wallet->contact_phone ?? '9999999999');
 
             $this->notificationService->dispatchNotification(
                 event:      FlightNotificationEvent::WALLET_DEBITED,
-                recipients: ['email' => $recipientEmail, 'phone' => $recipientPhone],
+                recipients: $recipients,
                 template:   'wallet_debited',
                 data:       [
                     'booking_reference' => $txn->reference,
@@ -544,38 +545,14 @@ class FlightNotificationSubscriber
         try {
             $txn = $event->transaction;
             $wallet = $event->wallet;
-            $ownerEmail = null;
-            $ownerPhone = null;
-            if ($wallet->owner_id) {
-                // Check if owner is an Agent
-                $agent = DB::table('flight_agents')->where('id', $wallet->owner_id)->orWhere('user_id', $wallet->owner_id)->first();
-                if ($agent) {
-                    $ownerEmail = $agent->email ?? null;
-                    $ownerPhone = $agent->phone ?? null;
-                }
-                // Check if owner is a Distributor
-                if (! $ownerEmail) {
-                    $dist = DB::table('flight_distributors')->where('id', $wallet->owner_id)->orWhere('user_id', $wallet->owner_id)->first();
-                    if ($dist) {
-                        $ownerEmail = $dist->email ?? null;
-                        $ownerPhone = $dist->phone ?? null;
-                    }
-                }
-                // Check direct User
-                if (! $ownerEmail) {
-                    $user = DB::table('users')->where('id', $wallet->owner_id)->first();
-                    if ($user) {
-                        $ownerEmail = $user->email ?? null;
-                        $ownerPhone = $user->phone ?? null;
-                    }
-                }
+            $recipients = $this->walletOwnerContact($wallet);
+            if ($recipients === null) {
+                return;
             }
-            $recipientEmail = $ownerEmail ?? ($wallet->contact_email ?? 'partner@nexdine.com');
-            $recipientPhone = $ownerPhone ?? ($wallet->contact_phone ?? '9999999999');
 
             $this->notificationService->dispatchNotification(
                 event:      FlightNotificationEvent::WALLET_REFUNDED,
-                recipients: ['email' => $recipientEmail, 'phone' => $recipientPhone],
+                recipients: $recipients,
                 template:   'wallet_refunded',
                 data:       [
                     'booking_reference' => $txn->reference,
@@ -590,6 +567,41 @@ class FlightNotificationSubscriber
         } catch (Throwable $e) {
             Log::warning('Subscriber error on wallet refunded notification', ['error' => $e->getMessage()]);
         }
+    }
+
+    /**
+     * Who a wallet belongs to, by its owner type and within its own agency:
+     * an agent's or distributor's email/phone, or the agency's onboarding
+     * contact for the agency's own wallet. Null when there is no real contact,
+     * so the message is skipped rather than sent to someone else or to a
+     * placeholder address.
+     *
+     * @return array{email: ?string, phone: ?string}|null
+     */
+    protected function walletOwnerContact($wallet): ?array
+    {
+        $type = strtoupper((string) (is_object($wallet->owner_type) ? $wallet->owner_type->value : $wallet->owner_type));
+        $ownerId = (int) $wallet->owner_id;
+        if ($ownerId <= 0) {
+            return null;
+        }
+
+        $owner = match ($type) {
+            'AGENT' => DB::table('flight_agents')->where('id', $ownerId)->where('tenant_id', $wallet->tenant_id)->first(['email', 'phone']),
+            'DISTRIBUTOR' => DB::table('flight_distributors')->where('id', $ownerId)->where('tenant_id', $wallet->tenant_id)->first(['email', 'phone']),
+            'TENANT' => DB::table('tenants')->where('id', $ownerId)->first(['contact_email as email', 'contact_phone as phone']),
+            default => null,
+        };
+        // Older partner wallets were keyed by the partner's login: only when no
+        // agent/distributor has that id in this agency, that agency's user.
+        if (! $owner && in_array($type, ['AGENT', 'DISTRIBUTOR'], true)) {
+            $owner = DB::table('users')->where('id', $ownerId)->where('tenant_id', $wallet->tenant_id)->first(['email', 'phone']);
+        }
+
+        $email = trim((string) ($owner->email ?? '')) ?: null;
+        $phone = trim((string) ($owner->phone ?? '')) ?: null;
+
+        return ($email || $phone) ? ['email' => $email, 'phone' => $phone] : null;
     }
 
     public function subscribe(Dispatcher $events): array

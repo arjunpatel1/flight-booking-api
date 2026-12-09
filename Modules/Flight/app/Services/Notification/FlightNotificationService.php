@@ -62,7 +62,10 @@ class FlightNotificationService
                 }
 
                 // Generate deterministic idempotency key for this event + booking + channel + recipient
-                $bookingKey = $booking ? "booking:{$booking->id}" : 'direct';
+                // A message with no booking (wallet debit, refund…) is told apart by
+                // its content, e.g. its transaction id: otherwise the second
+                // wallet debit to the same agent would look like a repeat and be dropped.
+                $bookingKey = $booking ? "booking:{$booking->id}" : 'direct:' . md5((string) json_encode($data));
                 $idempotencyKey = hash('sha256', "{$tenantId}:{$bookingKey}:{$event->value}:{$channelEnum->value}:{$recipient}:{$template}");
 
                 // Check for existing delivery

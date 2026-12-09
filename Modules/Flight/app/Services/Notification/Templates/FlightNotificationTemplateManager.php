@@ -67,18 +67,24 @@ class FlightNotificationTemplateManager
     /** The tenant whose brand the template being rendered uses. */
     protected ?int $brandTenantId = null;
 
+    /** True while rendering a plain email: no agency name, logo, link or contact. */
+    protected bool $unbranded = false;
+
     /**
      * Render subject, plain text message, and HTML message for given template,
-     * branded for the booking's tenant when one is given.
+     * branded for the booking's tenant when one is given. $unbranded leaves the
+     * agency out entirely (a B2B agent who switched "Agency details" off).
      */
-    public function render(string $template, array $rawPayload, ?int $tenantId = null): array
+    public function render(string $template, array $rawPayload, ?int $tenantId = null, bool $unbranded = false): array
     {
         $this->brandTenantId = $tenantId;
+        $this->unbranded = $unbranded;
 
         try {
             return $this->renderTemplate($template, $rawPayload);
         } finally {
             $this->brandTenantId = null;
+            $this->unbranded = false;
         }
     }
 
@@ -249,6 +255,33 @@ class FlightNotificationTemplateManager
                     'Amount Paid'       => "{$currency} {$amount}",
                     'Status'            => ($data['status'] ?? '') ?: 'Paid',
                 ];
+                // Made by a B2B agent: say which one.
+                if (filled($data['agent_name'] ?? null)) {
+                    $subject = "New Booking: {$bookingRef} by agent {$data['agent_name']} | {$flightNumber} ({$origin} → {$destination})";
+                    $text = "{$data['agent_name']} has booked and paid (from their wallet) for {$passengers} passenger" . ($passengers === 1 ? '' : 's') . " on flight {$flightNumber} ({$origin} to {$destination}).";
+                    $details = ['Booked by agent' => (string) $data['agent_name']] + $details;
+                }
+                break;
+
+            // Sent to the B2B agent who made the booking (their own booking only).
+            case 'agent_booking_alert':
+                $customer = $data['customer_name'] ?? $paxName;
+                $passengers = (int) ($data['passenger_count'] ?? 1);
+                $subject = "Booking Confirmed: {$bookingRef} for {$customer} | {$flightNumber} ({$origin} → {$destination})";
+                $text = "Your booking for {$customer} ({$passengers} passenger" . ($passengers === 1 ? '' : 's') . ") on flight {$flightNumber} ({$origin} to {$destination}) is booked and paid from your wallet. Your customer has been emailed their confirmation; the e-ticket follows once it is issued.";
+                $headline = "Your Booking Is Confirmed";
+                $details = [
+                    'Booking Reference' => $bookingRef,
+                    'Customer'          => $customer,
+                    'Customer Email'    => $data['customer_email'] ?? '—',
+                    'Customer Phone'    => $data['customer_phone'] ?? '—',
+                    'Passengers'        => (string) $passengers,
+                    'Flight'            => $flightNumber,
+                    'Route'             => "{$origin} → {$destination}",
+                    'Departure'         => $departure ?: 'As per itinerary',
+                    'Paid From Wallet'  => "{$currency} {$amount}",
+                    'Status'            => ($data['status'] ?? '') ?: 'Paid',
+                ];
                 break;
 
             // Sent to the business when a customer asks for extra baggage,
@@ -369,6 +402,22 @@ class FlightNotificationTemplateManager
         ]);
         $supportLine = $support ? '<p style="margin:0 0 16px;font-size:13px;color:#475569;text-align:center;">Need help? ' . implode(' or ', $support) . '.</p>' : '';
 
+        // Plain email: a neutral header and no agency name, logo, button or
+        // support details anywhere (the agent's customer sees only their trip).
+        $headerHtml = '<table role="presentation" cellpadding="0" cellspacing="0"><tr><td>' . $logo . '</td><td style="padding-left:14px;">'
+            . '<div style="font-size:19px;font-weight:800;color:#0f172a;">' . $name . '</div>'
+            . '<div style="margin-top:3px;font-size:12px;color:#64748b;">Flight Booking</div></td></tr></table>';
+        if ($this->unbranded) {
+            $color = '#0f172a';
+            $headerHtml = '<div style="font-size:19px;font-weight:800;color:#0f172a;">Your flight booking</div>';
+            $button = '';
+            $supportLine = '';
+        }
+        $securityWho = $this->unbranded ? 'Your travel agent' : $name;
+        $footer = $this->unbranded
+            ? 'This is an automated message about your booking. Please do not reply to this email.'
+            : 'Sent by ' . $name . '<br><span style="color:#94a3b8;">This is an automated message about your booking. Please do not reply to this email.</span>';
+
         return <<<HTML
 <!DOCTYPE html>
 <html>
@@ -383,13 +432,7 @@ class FlightNotificationTemplateManager
     <tr><td style="height:5px;background:{$color};"></td></tr>
     <tr>
       <td style="padding:22px 26px;border-bottom:1px solid #eef2f7;">
-        <table role="presentation" cellpadding="0" cellspacing="0"><tr>
-          <td>{$logo}</td>
-          <td style="padding-left:14px;">
-            <div style="font-size:19px;font-weight:800;color:#0f172a;">{$name}</div>
-            <div style="margin-top:3px;font-size:12px;color:#64748b;">Flight Booking</div>
-          </td>
-        </tr></table>
+        {$headerHtml}
       </td>
     </tr>
     <tr>
@@ -402,13 +445,13 @@ class FlightNotificationTemplateManager
         {$button}
         {$supportLine}
         <div style="background:#fff7ed;border:1px solid #fed7aa;border-radius:10px;padding:12px 16px;font-size:12px;line-height:1.55;color:#9a3412;margin-bottom:24px;">
-          <strong>Security reminder:</strong> {$name} will never ask for your card details, OTP or password by phone, email or chat.
+          <strong>Security reminder:</strong> {$securityWho} will never ask for your card details, OTP or password by phone, email or chat.
         </div>
       </td>
     </tr>
     <tr>
       <td style="background:#0f172a;padding:18px 26px;text-align:center;font-size:12px;line-height:1.6;color:#cbd5e1;">
-        Sent by {$name}<br><span style="color:#94a3b8;">This is an automated message about your booking. Please do not reply to this email.</span>
+        {$footer}
       </td>
     </tr>
   </table>

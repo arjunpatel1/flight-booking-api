@@ -81,7 +81,7 @@ class FlightTicketController extends Controller
             }
         }
 
-        $pdfBinary = $this->ticketingService->generateEticketPdf($booking);
+        $pdfBinary = $this->ticketingService->generateEticketPdf($booking, $this->hiddenSections($request, $booking));
         $safeRef = preg_replace('/[^A-Za-z0-9_-]/', '', $booking->booking_reference);
         $filename = "eticket-{$safeRef}.pdf";
 
@@ -100,11 +100,30 @@ class FlightTicketController extends Controller
         $tenantId = app(TenantContext::class)->id();
         $booking = $this->resolveBooking($request, $identifier, $tenantId);
 
-        $html = app(\Modules\Flight\Services\Ticketing\FlightEticketPdfService::class)->renderHtml($booking);
+        $html = app(\Modules\Flight\Services\Ticketing\FlightEticketPdfService::class)
+            ->renderHtml($booking, $this->hiddenSections($request, $booking));
 
         return response($html, 200, [
             'Content-Type' => 'text/html; charset=UTF-8',
         ]);
+    }
+
+    /**
+     * Sections the B2B agent switched off (?hide=fare,logo or ?hide[]=fare).
+     * Only an agent's booking can be trimmed; every other ticket prints in full.
+     *
+     * @return list<string>
+     */
+    protected function hiddenSections(Request $request, FlightBooking $booking): array
+    {
+        if ((int) data_get($booking->meta, 'agent_id', 0) <= 0) {
+            return [];
+        }
+
+        $hide = $request->query('hide', []);
+        $hide = is_array($hide) ? $hide : explode(',', (string) $hide);
+
+        return app(\Modules\Flight\Services\Ticketing\FlightEticketPdfService::class)->hideableSections($hide);
     }
 
     protected function resolveBooking(Request $request, string $identifier, ?int $tenantId): FlightBooking

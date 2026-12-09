@@ -376,6 +376,9 @@ class FlightSearchEngine
 
         $depTime = substr((string) $inv->departure_time, 0, 5);
         $arrTime = substr((string) $inv->arrival_time, 0, 5);
+        // Inventory keeps clock times only: landing "earlier" than take-off
+        // means the next day (the same rule calculateDurationMinutes uses).
+        $arrDate = $this->arrivalDate($params->departureDate, $depTime, $arrTime);
 
         $fares = [];
         $activeFares = $inv->fares->where('status', 'active');
@@ -479,9 +482,9 @@ class FlightSearchEngine
                 'datetime' => "{$params->departureDate} {$depTime}:00",
             ],
             'arrival'              => [
-                'date'     => $params->departureDate,
+                'date'     => $arrDate,
                 'time'     => $arrTime,
-                'datetime' => "{$params->departureDate} {$arrTime}:00",
+                'datetime' => "{$arrDate} {$arrTime}:00",
             ],
             'duration_minutes'     => $durationMinutes,
             'duration'             => $this->formatDuration($durationMinutes),
@@ -713,7 +716,10 @@ class FlightSearchEngine
                 'datetime' => $depDateTime,
             ],
             'arrival'              => [
-                'date'     => $params->departureDate,
+                // A supplier's full arrival timestamp carries its own date.
+                'date'     => preg_match('/^\d{4}-\d{2}-\d{2}/', (string) $arrDateTime, $m)
+                    ? $m[0]
+                    : $this->arrivalDate($params->departureDate, $depTime, $arrTime),
                 'time'     => $arrTime,
                 'datetime' => $arrDateTime,
             ],
@@ -1038,6 +1044,14 @@ class FlightSearchEngine
     /**
      * Calculate flight duration in minutes.
      */
+    /** The landing date (Y-m-d): the next day when the arrival clock time is before departure. */
+    protected function arrivalDate(string $departureDate, string $depTime, string $arrTime): string
+    {
+        return $arrTime !== '' && $depTime !== '' && $arrTime < $depTime
+            ? \Carbon\Carbon::parse($departureDate)->addDay()->toDateString()
+            : $departureDate;
+    }
+
     protected function calculateDurationMinutes(string $dep, string $arr): int
     {
         try {

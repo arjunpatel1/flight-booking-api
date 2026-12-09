@@ -336,8 +336,12 @@ Route::prefix('flight')->middleware(RestrictB2BPartnerAccess::class)->group(func
 
     // â”€â”€ Phase 20: B2B Booking Workspace â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     Route::get('/b2b/workspace', [FlightB2BController::class, 'workspace']);
+    // The agent's e-ticket switches (which sections to leave off their tickets).
+    Route::put('/b2b/ticket-preferences', [FlightB2BController::class, 'b2bTicketPreferences']);
     Route::middleware('tenant.feature:flight_wallet')->group(function () {
         Route::get('/b2b/wallet/top-ups/options', [FlightWalletTopUpController::class, 'options']);
+        // "I've paid by bank transfer / UPI": tells the agency to credit the wallet.
+        Route::post('/b2b/wallet/top-ups/offline-notice', [FlightWalletTopUpController::class, 'offlineNotice'])->middleware('throttle:5,1');
         Route::post('/b2b/wallet/top-ups', [FlightWalletTopUpController::class, 'start'])->middleware('throttle:10,1');
         Route::post('/b2b/wallet/top-ups/{uuid}/verify', [FlightWalletTopUpController::class, 'verify'])->whereUuid('uuid')->middleware('throttle:20,1');
         Route::get('/b2b/wallet/top-ups/{uuid}/status', [FlightWalletTopUpController::class, 'status'])->whereUuid('uuid')->middleware('throttle:30,1');
