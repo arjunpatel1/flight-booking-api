@@ -27,6 +27,11 @@ return [
     'guest_held_seats_per_flight' => env('FLIGHT_GUEST_HELD_SEATS_PER_FLIGHT', 9),
     'quote_ttl' => env('FLIGHT_QUOTE_TTL', 900),  // 15 minutes immutable quote validity
 
+    // The Chrome / Chromium / Edge program that turns e-tickets into PDFs.
+    // Leave empty to look in the usual Windows and Linux places; set it when
+    // the browser is installed somewhere else (e.g. /opt/google/chrome/chrome).
+    'pdf_browser_path' => env('FLIGHT_PDF_BROWSER_PATH', ''),
+
     // The agency whose logo, loader logo and favicon are shown to visitors
     // who are not signed in and not on an agency's own domain (the public
     // flight site and the login page). Empty: the platform default logo.

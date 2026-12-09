@@ -233,10 +233,13 @@ class FlightBookingService
         // Ages and passport validity count on the day of travel, not today.
         $travelDate = $this->quoteTravelDate($quote);
 
+        // Every traveller problem is collected and reported together (named
+        // "Traveller N" as on the booking forms), so one attempt shows them all.
+        $problems = [];
         foreach ($passengersData as $idx => $pax) {
             $typeStr = strtoupper($pax['passenger_type'] ?? 'ADULT');
             $type = PassengerType::tryFrom($typeStr) ?? PassengerType::ADULT;
-            $label = 'Passenger #' . ($idx + 1);
+            $label = 'Traveller ' . ($idx + 1);
 
             if ($type === PassengerType::ADULT) {
                 $adultCount++;
@@ -248,24 +251,21 @@ class FlightBookingService
 
             // A child's or infant's fare depends on their age, so it must be proven.
             if (empty($pax['date_of_birth']) && $type !== PassengerType::ADULT) {
-                throw new DomainException("{$label} is a {$type->value}, so a date of birth is required.");
+                $problems[] = "{$label}: a date of birth is required for a " . strtolower($type->value) . '.';
             }
 
             if (! empty($pax['date_of_birth'])) {
                 $dob = Carbon::parse($pax['date_of_birth'])->startOfDay();
-                if ($dob->gt($travelDate)) {
-                    throw new DomainException("{$label}'s date of birth is after the travel date.");
-                }
                 $age = (int) $dob->diffInYears($travelDate);
 
-                if ($type === PassengerType::ADULT && $age < 12) {
-                    throw new DomainException("{$label} is marked as ADULT but will be {$age} on the travel date; adults must be 12 or older.");
-                }
-                if ($type === PassengerType::CHILD && ($age < 2 || $age >= 12)) {
-                    throw new DomainException("{$label} is marked as CHILD but will be {$age} on the travel date, outside the 2–11 range.");
-                }
-                if ($type === PassengerType::INFANT && $age >= 2) {
-                    throw new DomainException("{$label} is marked as INFANT but will be {$age} on the travel date; infants must be under 2.");
+                if ($dob->gt($travelDate)) {
+                    $problems[] = "{$label}: the date of birth is after the travel date.";
+                } elseif ($type === PassengerType::ADULT && $age < 12) {
+                    $problems[] = "{$label} is entered as an adult but will be {$age} on the travel date; adults must be 12 or older.";
+                } elseif ($type === PassengerType::CHILD && ($age < 2 || $age >= 12)) {
+                    $problems[] = "{$label} is entered as a child but will be {$age} on the travel date; children must be 2 to 11.";
+                } elseif ($type === PassengerType::INFANT && $age >= 2) {
+                    $problems[] = "{$label} is entered as an infant but will be {$age} on the travel date; infants must be under 2.";
                 }
             }
 
@@ -273,15 +273,18 @@ class FlightBookingService
             $paxInternational = $isInternational || ! empty($pax['is_international']);
             if ($paxInternational) {
                 if (empty($pax['passport_number'])) {
-                    throw new DomainException("Passport number is required for international passenger #" . ($idx + 1) . ".");
+                    $problems[] = "{$label}: a passport number is required for international flights.";
                 }
                 if (empty($pax['passport_expiry'])) {
-                    throw new DomainException("Passport expiry date is required for international passenger #" . ($idx + 1) . ".");
-                }
-                if (Carbon::parse($pax['passport_expiry'])->startOfDay()->lt($travelDate)) {
-                    throw new DomainException("{$label}'s passport expires ({$pax['passport_expiry']}) before the travel date.");
+                    $problems[] = "{$label}: a passport expiry date is required for international flights.";
+                } elseif (Carbon::parse($pax['passport_expiry'])->startOfDay()->lt($travelDate)) {
+                    $problems[] = "{$label}: the passport expires ({$pax['passport_expiry']}) before the travel date.";
                 }
             }
+        }
+
+        if ($problems !== []) {
+            throw new DomainException(implode(' ', $problems));
         }
 
         if ($adultCount < 1) {

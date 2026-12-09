@@ -230,6 +230,19 @@ class FlightHoldService
             $breakdown['passenger_prices'] = $passengerPrices;
         }
 
+        // final_customer_price stays one adult's price (older bookings read it as
+        // the unit); the whole booking's amount is spelt out next to it so no
+        // report or invoice mistakes the unit for the total.
+        $breakdown['price_basis'] = 'final_customer_price is per adult';
+        $breakdown['total_customer_price'] = $totalCustomerPrice;
+        if (isset($breakdown['pipeline_steps']) && is_array($breakdown['pipeline_steps'])) {
+            $breakdown['pipeline_steps'] = array_map(
+                fn ($step) => is_array($step) && ($step['name'] ?? '') === 'Final Customer Price' ? [...$step, 'name' => 'Final Customer Price (per adult)'] : $step,
+                $breakdown['pipeline_steps']
+            );
+            $breakdown['pipeline_steps'][] = ['step' => count($breakdown['pipeline_steps']) + 1, 'name' => 'Total for all travellers', 'amount' => $totalCustomerPrice];
+        }
+
         $priceChanged = false;
         $priceDifference = 0.0;
 

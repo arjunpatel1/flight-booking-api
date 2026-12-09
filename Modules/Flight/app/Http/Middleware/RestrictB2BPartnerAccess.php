@@ -21,7 +21,9 @@ class RestrictB2BPartnerAccess
     /** Signed-in flight endpoints a partner may call (relative to api/v1/flight/). */
     private const PARTNER_ROUTES = [
         'b2b/workspace',
+        'b2b/ticket-preferences',
         'b2b/wallet/top-ups/options',
+        'b2b/wallet/top-ups/offline-notice',
         'b2b/wallet/top-ups',
         'b2b/wallet/top-ups/{uuid}/verify',
         'b2b/wallet/top-ups/{uuid}/status',

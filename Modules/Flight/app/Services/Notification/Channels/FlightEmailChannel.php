@@ -31,19 +31,23 @@ class FlightEmailChannel implements FlightNotificationChannelInterface
         }
 
         $tenantId = $booking?->tenant_id ? (int) $booking->tenant_id : null;
-        $rendered = $this->templateManager->render($template, $data, $tenantId);
+        // An agent who switched "Agency details" off gets plain emails for their
+        // bookings: no agency name, logo, link or contact, matching the ticket.
+        $hidden = $this->agentHiddenSections($booking);
+        $unbranded = in_array('agency_contact', $hidden, true);
+        $rendered = $this->templateManager->render($template, $data, $tenantId, $unbranded);
         $subject = $rendered['subject'];
         $html = $rendered['html'];
         $messageId = 'EMAIL-' . strtoupper(Str::random(12));
         $brand = $this->templateManager->brand($tenantId);
-        $fromName = $brand['name'];
-        $ticket = $this->eticketAttachment($template, $booking);
+        $fromName = $unbranded ? 'Flight Booking' : $brand['name'];
+        $ticket = $this->eticketAttachment($template, $booking, $hidden);
 
         try {
             // The booking agency's own mail server when connected, else the platform mailer.
             $own = $booking?->tenant_id ? app(TenantMailerService::class)->resolve((int) $booking->tenant_id) : null;
 
-            ($own['mailer'] ?? Mail::mailer())->html($html, function ($message) use ($recipient, $subject, $fromName, $ticket, $own, $html, $brand) {
+            ($own['mailer'] ?? Mail::mailer())->html($html, function ($message) use ($recipient, $subject, $fromName, $ticket, $own, $html, $brand, $unbranded) {
                 $message->to($recipient)->subject($subject);
                 // The agency's uploaded logo travels inside the email (CID), so
                 // it shows without a public https URL.
@@ -52,7 +56,7 @@ class FlightEmailChannel implements FlightNotificationChannelInterface
                 }
                 // MAIL_FROM_NAME may be unset or a placeholder; show the brand.
                 if ($own) {
-                    $message->from($own['from_address'], $own['from_name'] ?: $fromName);
+                    $message->from($own['from_address'], $unbranded ? $fromName : ($own['from_name'] ?: $fromName));
                 } elseif (filled(config('mail.from.address'))) {
                     $message->from((string) config('mail.from.address'), $fromName);
                 }
@@ -98,19 +102,41 @@ class FlightEmailChannel implements FlightNotificationChannelInterface
     }
 
     /**
+     * The e-ticket sections the booking's B2B agent switched off ([] for any
+     * other booking, or when the agent can't be found in the booking's agency).
+     *
+     * @return list<string>
+     */
+    protected function agentHiddenSections(?FlightBooking $booking): array
+    {
+        $agentId = (int) data_get($booking?->meta, 'agent_id', 0);
+        if (! $booking || $agentId <= 0) {
+            return [];
+        }
+
+        $saved = \Modules\Flight\Models\FlightAgent::withoutGlobalScopes()
+            ->where('tenant_id', $booking->tenant_id)
+            ->find($agentId)?->ticket_hidden_sections;
+
+        return app(FlightEticketPdfService::class)->hideableSections((array) ($saved ?? []));
+    }
+
+    /**
      * The e-ticket PDF for ticket emails. A PDF failure is logged and the
      * email still goes out without the attachment.
      *
      * @return array{data: string, name: string}|null
      */
-    protected function eticketAttachment(string $template, ?FlightBooking $booking): ?array
+    protected function eticketAttachment(string $template, ?FlightBooking $booking, ?array $hidden = null): ?array
     {
         if (! $booking || ! in_array($template, ['ticket_issued', 'eticket_available'], true)) {
             return null;
         }
 
         try {
-            $pdf = app(FlightEticketPdfService::class)->generate($booking);
+            // An agent's booking goes to their traveller as the agent set it up:
+            // the same sections left off as on the ticket they download.
+            $pdf = app(FlightEticketPdfService::class)->generate($booking, $hidden ?? $this->agentHiddenSections($booking));
             if (! str_starts_with($pdf, '%PDF-')) {
                 return null;
             }

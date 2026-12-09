@@ -5,8 +5,10 @@ namespace Modules\Flight\Http\Controllers\Api\V1;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Controllers\Controller;
 use Modules\Flight\Services\Booking\FlightPnrAllocationService;
+use Modules\Flight\Services\Notification\FlightAlertRecipients;
 use Modules\Flight\Services\Pricing\FlightConvenienceFee;
 use Modules\Flight\Services\Servicing\FlightRefundPolicyService;
 use Modules\Saas\Models\Tenant;
@@ -73,7 +75,18 @@ class FlightBookingSettingsController extends Controller
             'gateway_charges.*.percent' => ['nullable', 'numeric', 'min:0', 'max:20'],
             'gateway_charges.*.fixed' => ['nullable', 'numeric', 'min:0', 'max:1000'],
             'gateway_charges.*.gst_on_fee' => ['nullable', 'boolean'],
+            // Where B2B agents send money for a wallet top-up by bank transfer or UPI.
+            'offline_payment' => ['sometimes', 'array'],
+            'offline_payment.account_name' => ['nullable', 'string', 'max:120'],
+            'offline_payment.bank_name' => ['nullable', 'string', 'max:120'],
+            'offline_payment.account_number' => ['nullable', 'string', 'regex:/^[0-9 ]{6,24}$/'],
+            'offline_payment.ifsc' => ['nullable', 'string', 'regex:/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/'],
+            'offline_payment.upi_id' => ['nullable', 'string', 'max:100', 'regex:/^[A-Za-z0-9._-]{2,}@[A-Za-z]{2,}$/'],
+            'offline_payment.instructions' => ['nullable', 'string', 'max:500'],
         ], [
+            'offline_payment.account_number.regex' => 'Enter the bank account number (digits only).',
+            'offline_payment.ifsc.regex' => 'Enter a valid 11-character IFSC (e.g. HDFC0001234).',
+            'offline_payment.upi_id.regex' => 'Enter a valid UPI ID (e.g. balajitravels@okhdfc).',
             'invoice.gstin.regex' => 'Enter a valid 15-character GSTIN (e.g. 36ABCDE1234F1Z5).',
             'invoice.state_code.regex' => 'Enter the 2-digit GST state code (e.g. 36 for Telangana).',
         ]);
@@ -86,6 +99,14 @@ class FlightBookingSettingsController extends Controller
             $flightSettings['pnr_confirmation_timeout_minutes'] = (int) $data['pnr_confirmation_timeout_minutes'];
         }
         if (array_key_exists('booking_alert_emails', $data)) {
+            // Agency alerts list every agent's customers: never send them to an agent.
+            foreach ($data['booking_alert_emails'] as $index => $email) {
+                if (FlightAlertRecipients::isAgentEmail((int) $tenant->id, (string) $email)) {
+                    throw ValidationException::withMessages([
+                        "booking_alert_emails.{$index}" => "{$email} belongs to a B2B agent. Agency alerts include every agent's customers, so use the agency's own email here.",
+                    ]);
+                }
+            }
             $flightSettings['booking_alert_emails'] = array_values(array_unique(array_map(
                 fn ($email) => strtolower(trim((string) $email)),
                 $data['booking_alert_emails'],
@@ -113,6 +134,17 @@ class FlightBookingSettingsController extends Controller
                 $invoice['state_code'] = substr($invoice['gstin'], 0, 2);
             }
             $flightSettings['invoice'] = array_replace((array) ($flightSettings['invoice'] ?? []), $invoice);
+        }
+        if (array_key_exists('offline_payment', $data)) {
+            $offline = (array) $data['offline_payment'];
+            $flightSettings['offline_payment'] = [
+                'account_name' => trim((string) ($offline['account_name'] ?? '')),
+                'bank_name' => trim((string) ($offline['bank_name'] ?? '')),
+                'account_number' => preg_replace('/\s+/', '', (string) ($offline['account_number'] ?? '')),
+                'ifsc' => strtoupper(trim((string) ($offline['ifsc'] ?? ''))),
+                'upi_id' => strtolower(trim((string) ($offline['upi_id'] ?? ''))),
+                'instructions' => trim((string) ($offline['instructions'] ?? '')),
+            ];
         }
         if (array_key_exists('gateway_charges', $data)) {
             $charges = [];
@@ -147,7 +179,25 @@ class FlightBookingSettingsController extends Controller
             'convenience_fee_per_passenger' => (float) data_get($tenant->settings, 'flight_booking.convenience_fee_per_passenger', 0),
             'invoice' => app(\Modules\Flight\Services\Invoice\FlightInvoiceService::class)->sellerDetails($tenant),
             'gateway_charges' => \Modules\Flight\Services\Report\FlightProfitService::gatewayCharges($tenant),
+            'offline_payment' => self::offlinePaymentDetails($tenant),
         ];
+    }
+
+    /**
+     * The agency's bank account and UPI ID for B2B wallet top-ups by transfer
+     * (empty strings when not set).
+     *
+     * @return array{account_name: string, bank_name: string, account_number: string, ifsc: string, upi_id: string, instructions: string}
+     */
+    public static function offlinePaymentDetails(?Tenant $tenant): array
+    {
+        $saved = (array) data_get($tenant?->settings, 'flight_booking.offline_payment', []);
+        $details = [];
+        foreach (['account_name', 'bank_name', 'account_number', 'ifsc', 'upi_id', 'instructions'] as $key) {
+            $details[$key] = trim((string) ($saved[$key] ?? ''));
+        }
+
+        return $details;
     }
 
     /** Tenant cancellation & refund policy (defaults until the tenant saves its own). */
