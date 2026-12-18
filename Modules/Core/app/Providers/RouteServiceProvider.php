@@ -135,16 +135,21 @@ class RouteServiceProvider extends ServiceProvider
             ], 429)));
 
         RateLimiter::for('login', function (Request $request) {
-            $username = 'identifier';
-            $identifierValue = $request->{$username};
-            $identifierStr = is_scalar($identifierValue) ? (string) $identifierValue : md5(json_encode($identifierValue));
-            $maxAttempts = (int) env('LOGIN_RATE_LIMIT', 3);
-            return Limit::perMinute($maxAttempts)->by($identifierStr . $request->ip())
-                ->response(function ($request, $headers) use ($username) {
-                    throw new TooManyLoginAttemptsException(
-                        retryAfter: $headers['Retry-After']
-                    );
-                });
+            // Count attempts per account, whichever field names it, and per
+            // address. Behind a proxy the address alone can change between
+            // requests, which let repeated wrong passwords through unlimited.
+            $raw = $request->input('identifier') ?? $request->input('email') ?? $request->input('phone');
+            $identifier = is_scalar($raw) ? strtolower(trim((string) $raw)) : md5((string) json_encode($raw));
+            $maxAttempts = max(1, (int) env('LOGIN_RATE_LIMIT', 5));
+            $tooMany = function ($request, $headers) {
+                throw new TooManyLoginAttemptsException(retryAfter: (int) ($headers['Retry-After'] ?? 60));
+            };
+            $limits = [Limit::perMinute($maxAttempts * 4)->by('login-ip:' . $request->ip())->response($tooMany)];
+            if ($identifier !== '') {
+                array_unshift($limits, Limit::perMinute($maxAttempts)->by('login-id:' . sha1($identifier))->response($tooMany));
+            }
+
+            return $limits;
         });
 
     }

@@ -995,6 +995,10 @@ HTML;
         // Statuses as recorded
         $statusValue = fn ($status): string => is_object($status) && property_exists($status, 'value') ? (string) $status->value : (string) $status;
         $bookingStatus = str_replace('_', ' ', $upper($statusValue($booking->booking_status)));
+        // Same wording as the bookings list: a paid booking whose ticket is issued is "Ticketed".
+        if (in_array($bookingStatus, ['BOOKED', 'CONFIRMED', 'COMPLETED'], true) && $upper($statusValue($booking->ticket_status)) === 'ISSUED') {
+            $bookingStatus = 'TICKETED';
+        }
         $paymentStatus = $upper($statusValue($booking->payment_status));
 
         $agency = $this->agencyDetails($booking, $asAgent);

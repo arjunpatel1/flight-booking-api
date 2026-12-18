@@ -62,8 +62,18 @@ class FlightOfferService
         $subtotal = max(0, $baseSubtotal - (float) ($selectedDiscount['discount'] ?? 0));
         $minimum = (float) ($coupon->minimum_spend ?? 0);
         $maximum = $coupon->maximum_spend;
-        if ($subtotal < $minimum || ($maximum !== null && $subtotal > (float) $maximum)) {
-            throw new DomainException('This offer does not meet the booking amount requirements.');
+        // Say what the limit is, so the customer knows how far off the booking is.
+        $amount = fn (float $value): string => ($quote->currency === 'INR' || ! $quote->currency ? '₹' : $quote->currency . ' ')
+            . number_format($value, fmod($value, 1.0) === 0.0 ? 0 : 2);
+        if ($subtotal < $minimum) {
+            throw new DomainException(sprintf(
+                'This offer is valid on bookings of %s or more. Add %s more to use it.',
+                $amount($minimum),
+                $amount(round($minimum - $subtotal, 2)),
+            ));
+        }
+        if ($maximum !== null && $subtotal > (float) $maximum) {
+            throw new DomainException(sprintf('This offer is valid on bookings of up to %s only.', $amount((float) $maximum)));
         }
         if (! $this->matchesFlightConditions($coupon, $quote)) {
             throw new DomainException('This offer is not valid for the selected flight, route, or fare family.');

@@ -100,7 +100,45 @@ class FlightCustomerDirectoryService
                 'pax_count_adult', 'pax_count_child', 'pax_count_infant', 'created_at',
             ])
             ->groupBy(fn (FlightBooking $b) => $this->keyFor($b))
-            ->reject(fn ($rows, $key) => $key === '');
+            ->reject(fn ($rows, $key) => $key === '')
+            ->pipe(fn (Collection $groups) => $this->mergeIntoAccounts($groups));
+    }
+
+    /**
+     * The same person booked as a guest (or by an agent) with the mobile number
+     * or email of their account: show them once, under the account. Numbers
+     * are compared on their last 10 digits, so 916301659583 and 6301659583 match.
+     */
+    private function mergeIntoAccounts(Collection $groups): Collection
+    {
+        $accountIds = $groups->keys()
+            ->filter(fn ($key) => str_starts_with((string) $key, 'account-'))
+            ->map(fn ($key) => (int) substr((string) $key, 8))
+            ->all();
+        if ($accountIds === []) {
+            return $groups;
+        }
+
+        $owners = [];
+        foreach (FlightCustomer::query()->whereIn('id', $accountIds)->get(['id', 'phone', 'email']) as $account) {
+            $phone = substr((string) preg_replace('/\D+/', '', (string) $account->phone), -10);
+            if (strlen($phone) === 10) {
+                $owners['phone-' . $phone] ??= 'account-' . $account->id;
+            }
+            $email = Str::lower(trim((string) $account->email));
+            if ($email !== '') {
+                $owners['email-' . md5($email)] ??= 'account-' . $account->id;
+            }
+        }
+
+        foreach ($owners as $guestKey => $accountKey) {
+            if ($groups->has($guestKey) && $groups->has($accountKey)) {
+                $groups->put($accountKey, $groups->get($accountKey)->concat($groups->get($guestKey)));
+                $groups->forget($guestKey);
+            }
+        }
+
+        return $groups;
     }
 
     private function keyFor(FlightBooking $booking): string
@@ -127,7 +165,8 @@ class FlightCustomerDirectoryService
 
         return [
             'key'                   => $key,
-            'type'                  => $account ? 'account' : 'guest',
+            // Booked only through partner agents: the agent's traveller, not a site guest.
+            'type'                  => $account ? 'account' : ($bookings->every(fn ($b) => (int) data_get($b->meta, 'agent_id', 0) > 0) ? 'agent' : 'guest'),
             'name'                  => $account?->name ?: ($latest->contact_name ?: 'Traveller'),
             'email'                 => $account?->email ?: $latest->contact_email,
             'phone'                 => $account?->phone ?: $latest->contact_phone,

@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Http\Controllers\Controller;
+use Modules\Flight\Http\Middleware\EnsureFlightAgencyAdmin;
 use Modules\Flight\Services\Booking\FlightPnrAllocationService;
 use Modules\Flight\Services\Notification\FlightAlertRecipients;
 use Modules\Flight\Services\Pricing\FlightConvenienceFee;
@@ -220,8 +221,13 @@ class FlightBookingSettingsController extends Controller
     public function showPublicRefundPolicy(Request $request, FlightRefundPolicyService $policies): JsonResponse
     {
         $tenant = $this->tenantForRead($request);
+        $policy = $tenant ? $policies->policyFor($tenant) : null;
+        // Travellers read the settings-based facts followed by the agency's own notes.
+        if ($policy !== null) {
+            $policy['policy_notes'] = $policies->policyText($policy);
+        }
 
-        return ApiResponse::success(['policy' => $tenant ? $policies->policyFor($tenant) : null]);
+        return ApiResponse::success(['policy' => $policy]);
     }
 
     public function updateRefundPolicy(Request $request, FlightRefundPolicyService $policies): JsonResponse
@@ -277,11 +283,57 @@ class FlightBookingSettingsController extends Controller
         $tenant = $this->tenantForRead($request);
         $value = data_get($tenant?->settings, "flight_booking.configurations.{$key}");
 
+        // This read is public (the storefront needs routes and prices), so
+        // anyone who is not an agency administrator gets only what a customer
+        // may see: no PNRs, purchase details or seat-load figures.
+        $viewer = $request->user();
+        if (! EnsureFlightAgencyAdmin::allows($viewer)) {
+            $value = $this->publicConfigurationValue($key, $value);
+        }
+
         return ApiResponse::success([
             'key' => $key,
             'value' => $value,
             'exists' => $value !== null,
         ]);
+    }
+
+    /** Route fields that describe the agency's purchase, never shown to the public. */
+    private const PRIVATE_ROUTE_FIELDS = [
+        'pnr', 'pnr_number', 'pnrs', 'pnr_list', 'purchase_date', 'purchase_price',
+        'purchase_cost', 'cost_price', 'total_seats_price', 'supplier', 'supplier_notes', 'notes',
+        'total_seats', 'total_adult_seats', 'total_child_seats',
+        'consumed_seats', 'consumed_adult_seats', 'consumed_child_seats',
+    ];
+
+    private function publicConfigurationValue(string $key, mixed $value): mixed
+    {
+        if ($key === 'route_pnrs') {
+            return null;
+        }
+        if ($key !== 'route_catalog' || ! is_array($value)) {
+            return $value;
+        }
+
+        return array_values(array_map(function ($route) {
+            if (! is_array($route)) {
+                return $route;
+            }
+            $adultTotal = (int) ($route['total_adult_seats'] ?? 0);
+            $childTotal = (int) ($route['total_child_seats'] ?? 0);
+            $total = (int) ($route['total_seats'] ?? 0) ?: $adultTotal + $childTotal;
+            $consumed = (int) ($route['consumed_seats'] ?? 0)
+                ?: (int) ($route['consumed_adult_seats'] ?? 0) + (int) ($route['consumed_child_seats'] ?? 0);
+            if ($total > 0) {
+                $route['available_seats'] = max(0, $total - $consumed);
+                if ($adultTotal > 0 || $childTotal > 0) {
+                    $route['available_adult_seats'] = max(0, $adultTotal - (int) ($route['consumed_adult_seats'] ?? 0));
+                    $route['available_child_seats'] = max(0, $childTotal - (int) ($route['consumed_child_seats'] ?? 0));
+                }
+            }
+
+            return array_diff_key($route, array_flip(self::PRIVATE_ROUTE_FIELDS));
+        }, $value));
     }
 
     /** Persist tenant-scoped flight configuration in the database. */

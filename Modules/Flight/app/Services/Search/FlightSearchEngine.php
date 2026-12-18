@@ -367,7 +367,7 @@ class FlightSearchEngine
      */
     protected function transformInternalInventoryToItinerary(FlightInventory $inv, FlightSearchParams $params, float $routeGstPercent = 0.0): array
     {
-        $durationMinutes = $this->calculateDurationMinutes($inv->departure_time, $inv->arrival_time);
+        $durationMinutes = $this->calculateDurationMinutes($inv->departure_time, $inv->arrival_time, $inv->originAirport?->timezone, $inv->destinationAirport?->timezone);
         $stops = isset($inv->metadata['stops']) ? (int) $inv->metadata['stops'] : 0;
         $originCode = $inv->originAirport?->iata_code ?? $params->origin;
         $destCode = $inv->destinationAirport?->iata_code ?? $params->destination;
@@ -1052,20 +1052,11 @@ class FlightSearchEngine
             : $departureDate;
     }
 
-    protected function calculateDurationMinutes(string $dep, string $arr): int
+    protected function calculateDurationMinutes(string $dep, string $arr, ?string $originTimezone = null, ?string $destinationTimezone = null): int
     {
-        try {
-            $d = strtotime($dep);
-            $a = strtotime($arr);
-            if ($d && $a) {
-                if ($a < $d) {
-                    $a += 86400; // Next-day arrival
-                }
-                return max(1, (int) round(($a - $d) / 60));
-            }
-        } catch (\Throwable) {}
-
-        return 135; // Default 2h 15m
+        // Each time is local to its own airport (see FlightDuration).
+        return \Modules\Flight\Support\FlightDuration::minutes($dep, $arr, $originTimezone, $destinationTimezone)
+            ?? 135; // Default 2h 15m
     }
 
     /**
