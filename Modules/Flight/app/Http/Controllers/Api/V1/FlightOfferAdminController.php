@@ -191,6 +191,27 @@ class FlightOfferAdminController extends Controller
             'conditions.routes.*' => ['required', 'string', 'regex:/^[A-Za-z0-9]{3}-[A-Za-z0-9]{3}$/'],
             'conditions.fare_families' => 'nullable|array',
             'conditions.fare_families.*' => 'required|string|max:64',
+        ], [
+            'name.required' => 'Enter a name for this offer.',
+            'code.required' => 'Enter the coupon code customers will type.',
+            'code.max' => 'The code can be at most 200 characters.',
+            'code.unique' => 'Another offer already uses this code.',
+            'type.required' => 'Choose whether the discount is a percentage or a fixed amount.',
+            'type.enum' => 'Choose whether the discount is a percentage or a fixed amount.',
+            'value.required' => 'Enter the discount value.',
+            'value.numeric' => 'The discount value must be a number.',
+            'value.min' => 'The discount must be more than 0.',
+            'value.max' => 'A percentage discount can be at most 100%.',
+            'is_active.required' => 'Choose whether the offer is active.',
+            'minimum_spend.min' => 'Minimum spend can\'t be negative.',
+            'maximum_spend.gte' => 'Maximum spend must be at least the minimum spend.',
+            'max_discount.min' => 'Maximum discount must be at least 1.',
+            'usage_limit.min' => 'Usage limit must be at least 1.',
+            'per_customer_limit.min' => 'Per-customer limit must be at least 1.',
+            'per_customer_limit.lte' => 'Per-customer limit can\'t be more than the total usage limit.',
+            'start_date.after_or_equal' => 'The start date can\'t be in the past.',
+            'end_date.after_or_equal' => 'The end date must be on or after the start date.',
+            'conditions.routes.*.regex' => 'Write each route as two airport codes, e.g. BLR-KWI.',
         ]);
 
         $names = array_filter(array_map(fn ($v) => trim((string) $v), (array) $data['name']));

@@ -195,20 +195,13 @@ class FlightFareAggregationEngine
             return 120;
         }
 
-        try {
-            $dep = strtotime($inventory->departure_time);
-            $arr = strtotime($inventory->arrival_time);
-            if ($dep && $arr) {
-                if ($arr < $dep) {
-                    $arr += 86400; // Next day arrival
-                }
-                return max(1, (int) round(($arr - $dep) / 60));
-            }
-        } catch (\Throwable) {
-            // fallback
-        }
-
-        return 120;
+        // Each time is local to its own airport (see FlightDuration).
+        return \Modules\Flight\Support\FlightDuration::minutes(
+            (string) $inventory->departure_time,
+            (string) $inventory->arrival_time,
+            $inventory->originAirport?->timezone,
+            $inventory->destinationAirport?->timezone,
+        ) ?? 120;
     }
 
     /**

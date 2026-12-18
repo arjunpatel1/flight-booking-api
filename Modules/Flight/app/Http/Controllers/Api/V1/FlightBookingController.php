@@ -16,6 +16,13 @@ use Modules\User\Models\User;
 
 class FlightBookingController extends Controller
 {
+    /** Traveller names: letters, spaces, dots, hyphens and apostrophes, as on a ticket. */
+    private const TRAVELLER_RULE_MESSAGES = [
+        'passengers.*.first_name.regex' => 'Traveller first names can only have letters, spaces, dots, hyphens and apostrophes.',
+        'passengers.*.last_name.regex'  => 'Traveller last names can only have letters, spaces, dots, hyphens and apostrophes.',
+        'contact_phone.regex'           => 'The contact phone number should have 10 to 15 digits.',
+    ];
+
     public function __construct(
         protected FlightBookingService $bookingService
     ) {}
@@ -51,7 +58,7 @@ class FlightBookingController extends Controller
             'flight_fare_id'                       => 'nullable',
             'quote_reference'                      => 'nullable|string',
             ...$this->travellerAndContactRules(),
-        ]);
+        ], self::TRAVELLER_RULE_MESSAGES);
 
         $validated['meta'] = $this->publicMeta($validated);
 
@@ -76,8 +83,8 @@ class FlightBookingController extends Controller
     {
         return [
             'passengers'                           => 'required|array|min:1',
-            'passengers.*.first_name'              => 'required|string|max:100',
-            'passengers.*.last_name'               => 'required|string|max:100',
+            'passengers.*.first_name'              => 'required|string|max:100|regex:/^[A-Za-z][A-Za-z .\'\-]*$/',
+            'passengers.*.last_name'               => 'required|string|max:100|regex:/^[A-Za-z][A-Za-z .\'\-]*$/',
             'passengers.*.title'                   => 'nullable|string|max:20',
             'passengers.*.passenger_type'          => 'nullable|string|in:ADULT,CHILD,INFANT,adult,child,infant',
             'passengers.*.date_of_birth'           => 'nullable|date',
@@ -96,7 +103,7 @@ class FlightBookingController extends Controller
             'passengers.*.extra_baggage_kg'        => 'nullable|numeric|min:1|max:100',
             'contact_name'                         => 'nullable|string|max:150',
             'contact_email'                        => 'nullable|email|max:150',
-            'contact_phone'                        => 'nullable|string|max:50',
+            'contact_phone'                        => 'nullable|string|max:50|regex:/^\+?[0-9 ()\-]{10,20}$/',
             'is_international'                     => 'nullable|boolean',
             'idempotency_key'                      => 'nullable|string|max:100',
             'meta'                                 => 'nullable|array',
@@ -114,7 +121,7 @@ class FlightBookingController extends Controller
             'legs'            => 'required|array|min:2|max:5',
             'legs.*.quote_id' => 'required|string|distinct',
             ...$this->travellerAndContactRules(),
-        ]);
+        ], self::TRAVELLER_RULE_MESSAGES);
 
         try {
             $tenant = $this->resolveTenant($request);
@@ -617,7 +624,7 @@ class FlightBookingController extends Controller
             'meal_preference'       => 'nullable|string|max:50',
             'frequent_flyer_number' => 'nullable|string|max:50',
             'contact_email'         => 'nullable|email|max:150',
-            'contact_phone'         => 'nullable|string|max:50',
+            'contact_phone'         => 'nullable|string|max:50|regex:/^\+?[0-9 ()\-]{10,20}$/',
         ]);
 
         try {

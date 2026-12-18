@@ -50,8 +50,44 @@ class FlightRefundPolicyService
             'min_days_before_departure' => 7,
         ],
         'refund_processing_days' => 7,
-        'policy_notes' => 'Refunds are credited to the original payment method within 7 working days of cancellation. Statutory taxes and airport fees are always refunded. Convenience fees are non-refundable.',
+        // The agency's own extra terms. Where the refund goes, how long it
+        // takes and whether the convenience fee comes back are written from
+        // the settings above (see factsFor), so they can't contradict them.
+        'policy_notes' => '',
     ];
+
+    /** The notes every agency started with: they restate settings that may since have changed. */
+    private const LEGACY_DEFAULT_NOTES = 'Refunds are credited to the original payment method within 7 working days of cancellation. Statutory taxes and airport fees are always refunded. Convenience fees are non-refundable.';
+
+    /**
+     * Plain statements drawn from the settings: where the money goes (an agent's
+     * booking is refunded to the agent's wallet), when, taxes and the
+     * convenience fee.
+     */
+    public function factsFor(array $policy, ?FlightBooking $booking = null): string
+    {
+        $toWallet = $booking !== null && (int) data_get($booking->meta, 'agent_id', 0) > 0;
+        $days = (int) $policy['refund_processing_days'];
+        $destination = $toWallet ? "the agent's wallet" : 'the original payment method';
+        $when = $toWallet ? 'as soon as the cancellation is processed' : ($days > 0
+            ? sprintf('within %d working day%s of cancellation', $days, $days === 1 ? '' : 's')
+            : 'once the cancellation is processed');
+        $facts = ["Refunds are credited to {$destination} {$when}."];
+        $facts[] = $policy['refund_taxes_on_no_show']
+            ? 'Statutory taxes and airport fees are always refunded.'
+            : 'Statutory taxes and airport fees are refunded unless the booking is a no-show.';
+        $facts[] = $policy['convenience_fee_refundable']
+            ? 'The convenience fee is refunded too.'
+            : 'The convenience fee is not refundable.';
+
+        return implode(' ', $facts);
+    }
+
+    /** Settings facts plus the agency's own notes, as shown to the traveller. */
+    public function policyText(array $policy, ?FlightBooking $booking = null): string
+    {
+        return trim($this->factsFor($policy, $booking) . ' ' . $policy['policy_notes']);
+    }
 
     public function policyFor(?Tenant $tenant): array
     {
@@ -123,7 +159,7 @@ class FlightRefundPolicyService
                 'min_days_before_departure' => max(0, (int) data_get($policy, 'look_in.min_days_before_departure', 0)),
             ],
             'refund_processing_days' => max(0, (int) ($policy['refund_processing_days'] ?? 0)),
-            'policy_notes' => trim((string) ($policy['policy_notes'] ?? '')),
+            'policy_notes' => ($notes = trim((string) ($policy['policy_notes'] ?? ''))) === self::LEGACY_DEFAULT_NOTES ? '' : $notes,
         ];
     }
 
@@ -223,7 +259,7 @@ class FlightRefundPolicyService
             'applied_rule' => $rule,
             'breakdown' => $lines,
             'refund_processing_days' => $policy['refund_processing_days'],
-            'policy_text' => trim($rule . ' ' . $policy['policy_notes']),
+            'policy_text' => trim($rule . ' ' . $this->policyText($policy, $booking)),
         ];
     }
 

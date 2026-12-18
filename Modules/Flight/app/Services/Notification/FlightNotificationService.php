@@ -11,6 +11,7 @@ use Modules\Flight\Enums\FlightNotificationStatus;
 use Modules\Flight\Jobs\SendFlightNotificationJob;
 use Modules\Flight\Models\FlightBooking;
 use Modules\Flight\Models\FlightNotificationDelivery;
+use Modules\Flight\Services\Notification\Channels\FlightWhatsAppChannel;
 use Throwable;
 
 class FlightNotificationService
@@ -61,6 +62,12 @@ class FlightNotificationService
                     continue;
                 }
 
+                // SMS has no provider connected, and WhatsApp needs a template
+                // the provider approved: queueing those would only log failures.
+                if (! $this->channelCanDeliver($channelEnum, $template, $tenantId)) {
+                    continue;
+                }
+
                 // Generate deterministic idempotency key for this event + booking + channel + recipient
                 // A message with no booking (wallet debit, refund…) is told apart by
                 // its content, e.g. its transaction id: otherwise the second
@@ -105,6 +112,15 @@ class FlightNotificationService
         }
 
         return $createdDeliveries;
+    }
+
+    protected function channelCanDeliver(FlightNotificationChannel $channel, string $template, ?int $tenantId): bool
+    {
+        return match ($channel) {
+            FlightNotificationChannel::EMAIL    => true,
+            FlightNotificationChannel::SMS      => false,
+            FlightNotificationChannel::WHATSAPP => app(FlightWhatsAppChannel::class)->approvedTemplate($template, $tenantId) !== null,
+        };
     }
 
     /**

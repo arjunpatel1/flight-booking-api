@@ -369,7 +369,7 @@ class FlightCustomerAuthController extends Controller
             'applied_rule' => $isPaid ? null : 'Nothing has been paid for this booking, so there is no charge and no refund.',
             'breakdown' => [],
             'refund_processing_days' => (int) $policy['refund_processing_days'],
-            'policy_text' => $policy['policy_notes'],
+            'policy_text' => app(\Modules\Flight\Services\Servicing\FlightRefundPolicyService::class)->policyText($policy, $booking),
         ];
 
         if ($isPaid && $blockedReason === null) {

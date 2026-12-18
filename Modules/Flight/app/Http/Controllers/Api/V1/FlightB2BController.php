@@ -28,6 +28,13 @@ use RuntimeException;
 
 class FlightB2BController extends Controller
 {
+    /** Traveller names: letters, spaces, dots, hyphens and apostrophes, as on a ticket. */
+    private const TRAVELLER_RULE_MESSAGES = [
+        'passengers.*.first_name.regex' => 'Traveller first names can only have letters, spaces, dots, hyphens and apostrophes.',
+        'passengers.*.last_name.regex'  => 'Traveller last names can only have letters, spaces, dots, hyphens and apostrophes.',
+        'contact_phone.regex'           => 'The contact phone number should have 10 to 15 digits.',
+    ];
+
     public function __construct(
         protected FlightB2BNetworkService $service,
         protected FlightWalletLedgerService $walletService,
@@ -207,6 +214,68 @@ class FlightB2BController extends Controller
             'TENANT'      => true,
             default       => false,
         };
+    }
+
+    /**
+     * Live bookings of this agency on the quoted flight and day that already
+     * carry one of these travellers (same first and last name). The booking
+     * reference is shown only when the caller may open that booking.
+     */
+    protected function duplicateTravellerBookings(array $actor, int $tenantId, FlightFareQuote $quote, array $passengers, ?string $idempotencyKey): array
+    {
+        if (! $quote->flight_inventory_id) {
+            return [];
+        }
+
+        $names = collect($passengers)
+            ->map(fn ($passenger) => $this->travellerKey($passenger['first_name'] ?? '', $passenger['last_name'] ?? ''))
+            ->filter()
+            ->unique();
+        if ($names->isEmpty()) {
+            return [];
+        }
+
+        $date = FlightBooking::departureDateOf((array) ($quote->selected_itinerary ?? []));
+
+        return FlightBooking::query()
+            ->where('tenant_id', $tenantId)
+            ->where('flight_inventory_id', $quote->flight_inventory_id)
+            ->whereNotIn('booking_status', [BookingStatus::CANCELLED->value, BookingStatus::FAILED->value])
+            // A retry of the same request is not a second booking.
+            ->when($idempotencyKey, fn ($query) => $query->where(fn ($inner) => $inner
+                ->whereNull('idempotency_key')
+                ->orWhere('idempotency_key', '!=', $idempotencyKey)))
+            ->with('passengers:id,booking_id,first_name,last_name')
+            ->latest('id')
+            ->limit(200)
+            ->get()
+            ->filter(fn (FlightBooking $booking) => $date === null
+                || FlightBooking::departureDateOf((array) ($booking->itinerary ?? [])) === $date)
+            ->map(function (FlightBooking $booking) use ($actor, $names) {
+                $travellers = $booking->passengers
+                    ->filter(fn ($passenger) => $names->contains($this->travellerKey($passenger->first_name, $passenger->last_name)))
+                    ->map(fn ($passenger) => trim($passenger->first_name . ' ' . $passenger->last_name))
+                    ->values()
+                    ->all();
+                if ($travellers === []) {
+                    return null;
+                }
+                $status = $booking->booking_status;
+
+                return [
+                    'booking_reference' => $this->actorOwnsBooking($actor, $booking) ? $booking->booking_reference : null,
+                    'booking_status'    => $status instanceof BookingStatus ? $status->value : (string) $status,
+                    'travellers'        => $travellers,
+                ];
+            })
+            ->filter()
+            ->values()
+            ->all();
+    }
+
+    private function travellerKey(?string $first, ?string $last): string
+    {
+        return strtoupper((string) preg_replace('/\s+/', ' ', trim(($first ?? '') . ' ' . ($last ?? ''))));
     }
 
     // ── PHASE 20: B2B BOOKING WORKSPACE ──────────────────────────────────────
@@ -662,8 +731,8 @@ class FlightB2BController extends Controller
             'quote_reference'                      => 'nullable|string',
             'flight_inventory_balance_id'          => 'nullable|integer',
             'passengers'                           => 'required|array|min:1',
-            'passengers.*.first_name'              => 'required|string|max:100',
-            'passengers.*.last_name'               => 'required|string|max:100',
+            'passengers.*.first_name'              => 'required|string|max:100|regex:/^[A-Za-z][A-Za-z .\'\-]*$/',
+            'passengers.*.last_name'               => 'required|string|max:100|regex:/^[A-Za-z][A-Za-z .\'\-]*$/',
             'passengers.*.title'                   => 'nullable|string|max:20',
             'passengers.*.passenger_type'          => 'nullable|string',
             'passengers.*.date_of_birth'           => 'nullable|date',
@@ -675,10 +744,14 @@ class FlightB2BController extends Controller
             'passengers.*.passport_country'        => 'nullable|string|max:3',
             'contact_name'                         => 'nullable|string|max:150',
             'contact_email'                        => 'nullable|email|max:150',
-            'contact_phone'                        => 'nullable|string|max:50',
+            'contact_phone'                        => 'nullable|string|max:50|regex:/^\+?[0-9 ()\-]{10,20}$/',
             'idempotency_key'                      => 'nullable|string|max:100',
             'meta'                                 => 'nullable|array',
-        ]);
+            // Set after the agent has seen the "already booked" warning and goes ahead.
+            'allow_duplicate_traveller'            => 'nullable|boolean',
+        ], self::TRAVELLER_RULE_MESSAGES);
+        $allowDuplicateTraveller = (bool) ($validated['allow_duplicate_traveller'] ?? false);
+        unset($validated['allow_duplicate_traveller']);
 
         // Inventory permission check if balance ID provided
         if (! empty($validated['flight_inventory_balance_id'])) {
@@ -758,6 +831,19 @@ class FlightB2BController extends Controller
 
         $validated['meta'] = $meta;
 
+        // The same traveller on the same flight and day is usually a double
+        // booking by mistake. Warn first; the agent can still go ahead.
+        if ($quote && ! $allowDuplicateTraveller) {
+            $duplicates = $this->duplicateTravellerBookings($actor, $tenant->id, $quote, $validated['passengers'], $validated['idempotency_key'] ?? null);
+            if ($duplicates !== []) {
+                return ApiResponse::errors(
+                    ['code' => 'DUPLICATE_TRAVELLER', 'bookings' => $duplicates],
+                    'This traveller is already booked on this flight.',
+                    409,
+                );
+            }
+        }
+
         try {
             $booking = $this->bookingService->createBooking($validated, $tenant, $user);
 
@@ -814,8 +900,8 @@ class FlightB2BController extends Controller
             'legs' => 'required|array|min:2|max:5',
             'legs.*.quote_id' => 'required|string|distinct',
             'passengers' => 'required|array|min:1',
-            'passengers.*.first_name' => 'required|string|max:100',
-            'passengers.*.last_name' => 'required|string|max:100',
+            'passengers.*.first_name' => 'required|string|max:100|regex:/^[A-Za-z][A-Za-z .\'\-]*$/',
+            'passengers.*.last_name' => 'required|string|max:100|regex:/^[A-Za-z][A-Za-z .\'\-]*$/',
             'passengers.*.title' => 'nullable|string|max:20',
             'passengers.*.passenger_type' => 'nullable|string',
             'passengers.*.date_of_birth' => 'nullable|date',
@@ -826,10 +912,10 @@ class FlightB2BController extends Controller
             'passengers.*.passport_country' => 'nullable|string|max:3',
             'contact_name' => 'nullable|string|max:150',
             'contact_email' => 'required|email|max:150',
-            'contact_phone' => 'nullable|string|max:50',
+            'contact_phone' => 'nullable|string|max:50|regex:/^\+?[0-9 ()\-]{10,20}$/',
             // Room is left for the ":<leg>" suffix each flight is stored with.
             'idempotency_key' => 'nullable|string|max:90',
-        ]);
+        ], self::TRAVELLER_RULE_MESSAGES);
 
         $meta = ['b2b_channel' => $role === 'AGENT' ? 'AGENT' : ($role === 'DISTRIBUTOR' ? 'DISTRIBUTOR' : 'TENANT_DIRECT')];
         if ($role === 'AGENT') {

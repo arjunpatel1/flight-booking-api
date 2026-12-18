@@ -156,7 +156,12 @@ class FlightTicketingService
                 if (! $ticketResponse->success) {
                     throw new FlightTicketingException('Supplier ticketing execution failed.');
                 }
-                $ticketNumbers = $ticketResponse->ticketNumbers;
+                // Seats the agency bought and loads itself (internal/direct
+                // inventory) get no airline ticket number from a supplier: the
+                // adapter behind them is a placeholder whose numbers look like
+                // a real airline's range. Those tickets carry the agency's own
+                // e-ticket reference until the airline number is entered.
+                $ticketNumbers = $isAdminManagedRoute ? [] : $ticketResponse->ticketNumbers;
             } catch (Throwable $e) {
                 $booking->update([
                     'pnr'                        => $pnr,
